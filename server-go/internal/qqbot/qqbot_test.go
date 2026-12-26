@@ -798,3 +798,153 @@ func TestGroupBotRoutingAndChanbindBotID(t *testing.T) {
 		t.Fatalf("expected [Designer] badge prefix in group reply, got %v", sentBodies)
 	}
 }
+
+func TestFeishuParityFeatures(t *testing.T) {
+	db := openTestDB(t)
+	tmpDir := t.TempDir()
+	toolFile := filepath.Join(tmpDir, "chart.png")
+	if err := os.WriteFile(toolFile, []byte("pngdata"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var sentBodies []string
+	var uploadedFiles int
+	qqSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/app/getAppAccessToken" {
+			_, _ = w.Write([]byte(`{"access_token":"tok","expires_in":7200}`))
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/files") {
+			mu.Lock()
+			uploadedFiles++
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"file_info":"fi-tool"}`))
+			return
+		}
+		var raw json.RawMessage
+		_ = json.NewDecoder(r.Body).Decode(&raw)
+		mu.Lock()
+		sentBodies = append(sentBodies, string(raw))
+		mu.Unlock()
+		_, _ = w.Write([]byte(`{"id":"m1"}`))
+	}))
+	defer qqSrv.Close()
+
+	store := jsonx.NewObject()
+	store.Set("qqbot", obj("enabled", true, "appId", "1", "clientSecret", "s", "requireMention", true, "markdownSupport", true))
+	svc := New(Config{
+		DB:        func() *sql.DB { return db },
+		Settings:  func(context.Context) (*jsonx.Object, error) { return store, nil },
+		DataDir:   tmpDir,
+		APIBase:   qqSrv.URL,
+		TokenBase: qqSrv.URL,
+		BoundChannel: func(_ context.Context, platform, chatID string) (chanbind.Binding, bool) {
+			if platform == "qqbot" && chatID == "c2c:bound-user" {
+				return chanbind.Binding{BotID: "mira", BotName: "Mira", ThreadID: "dm-mira"}, true
+			}
+			return chanbind.Binding{}, false
+		},
+	})
+	b := newBridge(svc, ReadSettings(store))
+	svc.mu.Lock()
+	svc.b = b
+	svc.mu.Unlock()
+	defer svc.Close()
+
+	// 1. Heartbeat GroupStatus & ClearSkipped.
+	_ = b.handleMessage(&qqbotapi.MessageEvent{
+		EventType:   qqbotapi.EventGroupMessageCreate,
+		ID:          "skip-1",
+		GroupOpenID: "G-hb",
+		Content:     "casual chatter",
+		Author:      qqbotapi.Author{MemberOpenID: "u1", Username: "Alice"},
+	})
+	gs := svc.GroupStatus()
+	if len(gs) != 1 {
+		t.Fatalf("expected 1 tracked group, got %d", len(gs))
+	}
+	go0, _ := jsonx.AsObject(gs[0])
+	if go0.Val("chatId") != "group:G-hb" || go0.Val("platform") != "qqbot" || int(jsonx.ToNumber(go0.Val("skippedCount"))) != 1 {
+		t.Fatalf("unexpected group status: %s", jsonx.MarshalString(go0))
+	}
+	svc.ClearSkipped("group:G-hb")
+	go0, _ = jsonx.AsObject(svc.GroupStatus()[0])
+	if int(jsonx.ToNumber(go0.Val("skippedCount"))) != 0 {
+		t.Fatalf("expected skippedCount=0 after ClearSkipped, got %s", jsonx.MarshalString(go0))
+	}
+
+	// 2. chanbind.LockedReply on /new, /thread, /continue.
+	handled, err := b.handleCommand(&qqbotapi.MessageEvent{
+		EventType: qqbotapi.EventC2CMessageCreate,
+		ID:        "cmd-lock",
+		Author:    qqbotapi.Author{UserOpenID: "bound-user"},
+	}, "c2c:bound-user", "/new")
+	if !handled || err != nil {
+		t.Fatalf("expected /new handled on bound chat: %v %v", handled, err)
+	}
+	mu.Lock()
+	if len(sentBodies) != 1 || !strings.Contains(sentBodies[0], "Mira") {
+		mu.Unlock()
+		t.Fatalf("expected chanbind LockedReply mentioning Mira, got %v", sentBodies)
+	}
+	sentBodies = nil
+	mu.Unlock()
+
+	// 3. Silent reply (NO_REPLY) sends nothing.
+	now := "2026-12-26T00:00:00.000Z"
+	_, _ = db.Exec(`INSERT INTO chat_threads (id, title, model, created_at, updated_at) VALUES ('t-sil', 'Sil', 'p:m', ?, ?)`, now, now)
+	_, _ = db.Exec(`INSERT INTO chat_messages (id, thread_id, message, timestamp, created_at, updated_at) VALUES ('m-sil', 't-sil', '{"role":"assistant","parts":[{"type":"text","text":"NO_REPLY"}]}', ?, ?, ?)`, now, now, now)
+	b.mu.Lock()
+	b.pending["t-sil"] = &turn{threadID: "t-sil", chatID: "group:G-hb", target: qqbotapi.Target{Scope: qqbotapi.ScopeGroup, ID: "G-hb"}, msgID: "in-sil", isGroup: true, stopWatch: make(chan struct{})}
+	b.mu.Unlock()
+	b.complete("t-sil", "m-sil")
+	mu.Lock()
+	if len(sentBodies) != 0 {
+		mu.Unlock()
+		t.Fatalf("NO_REPLY must send nothing, got %v", sentBodies)
+	}
+	mu.Unlock()
+
+	// 4. Group LLM_EMPTY_STREAM error is suppressed.
+	b.mu.Lock()
+	b.pending["t-err"] = &turn{threadID: "t-err", chatID: "group:G-hb", target: qqbotapi.Target{Scope: qqbotapi.ScopeGroup, ID: "G-hb"}, msgID: "in-err", isGroup: true, stopWatch: make(chan struct{})}
+	b.mu.Unlock()
+	b.fail("t-err", "LLM_EMPTY_STREAM: empty response")
+	mu.Lock()
+	if len(sentBodies) != 0 {
+		mu.Unlock()
+		t.Fatalf("group empty-stream error must be suppressed, got %v", sentBodies)
+	}
+	mu.Unlock()
+
+	// 5. Foreign turn completion (source != "qqbot") is ignored.
+	b.mu.Lock()
+	b.pending["t-for"] = &turn{threadID: "t-for", chatID: "c2c:u1", target: qqbotapi.Target{Scope: qqbotapi.ScopeC2C, ID: "u1"}, msgID: "in-for", stopWatch: make(chan struct{})}
+	b.mu.Unlock()
+	b.handleWS(obj("type", "generation_completed", "data", obj("threadId", "t-for", "source", "chat", "assistantMessageId", "x")))
+	if b.pendingForThread("t-for") == nil {
+		t.Fatal("foreign generation_completed must not complete pending qqbot turn")
+	}
+	b.take("t-for")
+
+	// 6. Tool-result file auto-send via chanops.ToolResultFilesFor.
+	toolMsg, _ := json.Marshal(map[string]any{
+		"role": "assistant",
+		"parts": []any{
+			map[string]any{"type": "text", "text": "已生成图表"},
+			map[string]any{"type": "tool-Bash", "state": "output-available", "result": "saved to " + toolFile},
+		},
+	})
+	_, _ = db.Exec(`INSERT INTO chat_threads (id, title, model, created_at, updated_at) VALUES ('t-tool', 'Tool', 'p:m', ?, ?)`, now, now)
+	_, _ = db.Exec(`INSERT INTO chat_messages (id, thread_id, message, timestamp, created_at, updated_at) VALUES ('m-tool', 't-tool', ?, ?, ?, ?)`, string(toolMsg), now, now, now)
+	b.mu.Lock()
+	b.pending["t-tool"] = &turn{threadID: "t-tool", chatID: "c2c:u1", target: qqbotapi.Target{Scope: qqbotapi.ScopeC2C, ID: "u1"}, msgID: "in-tool", stopWatch: make(chan struct{})}
+	b.mu.Unlock()
+	b.complete("t-tool", "m-tool")
+	mu.Lock()
+	defer mu.Unlock()
+	if uploadedFiles != 1 {
+		t.Fatalf("expected 1 auto-uploaded tool-result file, got %d", uploadedFiles)
+	}
+}

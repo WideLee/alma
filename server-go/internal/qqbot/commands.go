@@ -1,10 +1,13 @@
 package qqbot
 
 import (
+	"context"
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/yetone/alma/server-go/internal/chanbind"
 	"github.com/yetone/alma/server-go/internal/chanops"
 	"github.com/yetone/alma/server-go/internal/channelcontinue"
 	"github.com/yetone/alma/server-go/internal/qqbotapi"
@@ -29,11 +32,59 @@ func (b *bridge) handleCommand(ev *qqbotapi.MessageEvent, chatID, text string) (
 	target := ev.Target()
 
 	switch cmd {
+	case "/new", "/reset", "/clear", "/thread", "/continue":
+		if b.s.cfg.BoundChannel != nil {
+			bctx, bcancel := b.opCtx()
+			bd, ok := b.s.cfg.BoundChannel(bctx, Platform, chatID)
+			bcancel()
+			if ok && bd.ThreadID != "" {
+				b.replyStatic(target, ev.ID, chanbind.LockedReply(channelcontinue.ZH, bd.BotName), nil)
+				return true, nil
+			}
+		}
+	}
+
+	switch cmd {
 	case "/new", "/reset", "/clear":
-		if err := b.endMapping(chatID); err != nil {
+		if arg == "" {
+			if err := b.endMapping(chatID); err != nil {
+				return true, err
+			}
+			b.replyStatic(target, ev.ID, "✅ 已开始新对话 (New conversation started)", nil)
+			return true, nil
+		}
+		db, err := b.db()
+		if err != nil {
 			return true, err
 		}
-		b.replyStatic(target, ev.ID, "✅ 已开始新对话 (New conversation started)", nil)
+		ctx, cancel := b.opCtx()
+		defer cancel()
+		st := b.s.settings(ctx)
+		var own any
+		if dm := b.settings().DefaultModel; dm != "" {
+			own = dm
+		}
+		defaultModel := or(own, sub(st, "chat").Val("defaultModel"))
+		var wsID any
+		if id, err := chanops.Workspace(ctx, db, st, b.s.cfg.DataDir, Platform, chatID); err == nil && id != "" {
+			wsID = id
+		}
+		var parentID any
+		parent := b.activeThreadID(chatID)
+		if parent != "" {
+			parentID = parent
+		}
+		tid, err := chanops.CreateThread(ctx, db, arg, defaultModel, wsID, parentID)
+		if err != nil {
+			return true, err
+		}
+		if err := b.switchMapping(chatID, ev.SenderID(), tid); err != nil {
+			cctx, ccancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_, _ = db.ExecContext(cctx, `DELETE FROM chat_threads WHERE id = ?`, tid)
+			ccancel()
+			return true, err
+		}
+		b.replyStatic(target, ev.ID, "✅ 已创建并切换到新对话："+arg, nil)
 		return true, nil
 
 	case "/help", "/start":
@@ -46,10 +97,7 @@ func (b *bridge) handleCommand(ev *qqbotapi.MessageEvent, chatID, text string) (
 			b.replyStatic(target, ev.ID, "当前没有正在进行的对话。", nil)
 			return true, nil
 		}
-		b.mu.Lock()
-		t := b.pending[tid]
-		delete(b.pending, tid)
-		b.mu.Unlock()
+		t := b.take(tid)
 		if t != nil && t.stream != nil {
 			actx, cancel := b.opCtx()
 			_ = t.stream.Abort(actx)

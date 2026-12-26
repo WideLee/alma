@@ -74,6 +74,9 @@ func (s *Server) heartbeatGroups() []any {
 		out = append(out, s.FeishuBrain.GroupStatus("feishu")...)
 		out = append(out, s.FeishuBrain.GroupStatus("lark")...)
 	}
+	if s.QQBot != nil {
+		out = append(out, s.QQBot.GroupStatus()...)
+	}
 	return out
 }
 
@@ -92,5 +95,8 @@ func (s *Server) heartbeatClearSkipped(chatID any) {
 	if s.FeishuBrain != nil && s.FeishuBrain.BotInGo() {
 		s.FeishuBrain.ClearSkipped("feishu", id)
 		s.FeishuBrain.ClearSkipped("lark", id)
+	}
+	if s.QQBot != nil {
+		s.QQBot.ClearSkipped(id)
 	}
 }

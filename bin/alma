@@ -1701,7 +1701,7 @@ Usage:
   alma bot ask <slug> [--title t] "<task>"       Delegate async task to another bot
   alma bot consult <slug> "<question>"           Quick 1-turn consultation with another bot
   alma bot propose <name> --reason "<why>" [--description d]  Propose a new bot (user confirms)
-  alma bot join-group <slug> --platform <team|telegram|discord|feishu|lark|weixin> --target <id> [--name n] [--mode on_mention|active|silent]
+  alma bot join-group <slug> --platform <team|telegram|discord|feishu|lark|weixin|qqbot> --target <id> [--name n] [--mode on_mention|active|silent]
   alma bot leave-group <slug> <membershipId|targetId>
   alma bot groups [slug]               List group chat memberships
   alma bot routines <slug> [--json]    List the bot's own routines (add: alma cron add … --bot <slug>)
@@ -1949,6 +1949,7 @@ Usage:
   alma group <list|history|search|send|send-photo> ...   Telegram group chats
   alma discord <servers|list|history|send|send-photo|send-file|dm|sticker|delete> ...   Discord channels
   alma feishu <send|send-photo> <chatId> ...   Feishu chats
+  alma qqbot <status|list|send|send-photo|send-file|retract> ...   QQ Bot chats (c2c:<openid> or group:<openid>)
   alma weixin <status|list|send|send-photo|send-file> ...   WeChat chats (the user id is …@im.wechat)
   alma ignore <add|remove|list> [userId]   Users Alma ignores on chat channels
   alma team [status|host|join|invite|members|revoke|leave|relay|policy|channels|share] ...   Share Alma with a team
@@ -10243,7 +10244,7 @@ Without --squad: the squad of the project this folder is in.`;
             const mode = flag('--mode') || 'on_mention';
             const targetKind = flag('--kind') || (platform === 'team' ? 'team_channel' : 'external_group');
             if (!bot || !targetId) {
-                console.error('Usage: alma bot join-group <slug> --platform <team|telegram|discord|feishu|lark|weixin> --target <id> [--name n] [--mode on_mention|active|silent]');
+                console.error('Usage: alma bot join-group <slug> --platform <team|telegram|discord|feishu|lark|weixin|qqbot> --target <id> [--name n] [--mode on_mention|active|silent]');
                 process.exit(1);
             }
             const m = await api('POST', `/api/bots/${encodeURIComponent(bot)}/groups`, {
@@ -12072,6 +12073,83 @@ Without --squad: the squad of the project this folder is in.`;
         } else {
             console.error('Usage: alma feishu <send|send-photo> [args]');
             process.exit(1);
+        }
+        process.exit(0);
+    }
+
+    // ── QQBot ──────────────────────────────────────────────────────────
+    if (cmd === 'qqbot' || cmd === 'qq') {
+        const subcmd = args[1];
+        const usage = () => {
+            console.error('Usage: alma qqbot status');
+            console.error('       alma qqbot list                                    (chats the bot has talked in)');
+            console.error('       alma qqbot send <chatId> "<message>"               (c2c:<openid> or group:<openid>)');
+            console.error('       alma qqbot send-photo <chatId> <filePath> [caption]');
+            console.error('       alma qqbot send-file <chatId> <filePath> [caption]');
+            console.error('       alma qqbot retract <chatId> <messageId>');
+            process.exit(1);
+        };
+        const post = async (url, body) => {
+            let resp;
+            try {
+                resp = await fetch(`${BASE_URL}${url}`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(body),
+                });
+            } catch (err) {
+                console.error(describeConnectError(err));
+                process.exit(1);
+            }
+            const out = await resp.json().catch(() => ({}));
+            if (!resp.ok || !out?.ok) {
+                const why = out?.error || `HTTP ${resp.status}`;
+                const hint = /not active/i.test(why) ? ' (is QQBot enabled and connected? Settings → Channels → QQ)' : '';
+                console.error(`❌ Not sent: ${why}${hint}`);
+                process.exit(1);
+            }
+            return out;
+        };
+        if (subcmd === 'status') {
+            const st = await api('GET', '/api/qqbot/status');
+            console.log(
+                st?.running
+                    ? st?.connected
+                        ? '🟢 QQBot running, connected'
+                        : `🟡 QQBot running, connecting${st?.lastError ? ` (${st.lastError})` : ''}`
+                    : '⚪ QQBot not running'
+            );
+        } else if (subcmd === 'list') {
+            const res = await api('GET', '/api/channels/qqbot');
+            const list = res?.channels || [];
+            if (!list.length) {
+                console.log('(no QQBot chats yet)');
+            } else {
+                for (const c of list) {
+                    console.log(`${c.externalChatId}\t${c.label || ''}\t${c.lastActive || ''}`);
+                }
+            }
+        } else if (subcmd === 'send') {
+            const chatId = args[2];
+            const text = args.slice(3).join(' ').replace(/\\n/g, '\n');
+            if (!chatId || !text) usage();
+            const out = await post(`/api/qqbot/chats/${encodeURIComponent(chatId)}/send`, { text });
+            console.log(`✅ Sent to QQBot chat ${chatId}${out.messageId ? ` (message ${out.messageId})` : ''}`);
+        } else if (subcmd === 'send-photo' || subcmd === 'send-file') {
+            const chatId = args[2];
+            const filePath = args[3];
+            const caption = args.slice(4).join(' ') || undefined;
+            if (!chatId || !filePath) usage();
+            const out = await post(`/api/qqbot/chats/${encodeURIComponent(chatId)}/send`, { filePath, text: caption });
+            console.log(`✅ Sent ${subcmd === 'send-photo' ? 'photo' : 'file'} to QQBot chat ${chatId}${out.messageId ? ` (message ${out.messageId})` : ''}`);
+        } else if (subcmd === 'retract') {
+            const chatId = args[2];
+            const retractMessageId = args[3];
+            if (!chatId || !retractMessageId) usage();
+            await post(`/api/qqbot/chats/${encodeURIComponent(chatId)}/send`, { retractMessageId });
+            console.log(`✅ Retracted message ${retractMessageId} in ${chatId}`);
+        } else {
+            usage();
         }
         process.exit(0);
     }

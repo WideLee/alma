@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/yetone/alma/server-go/internal/chanbind"
+	"github.com/yetone/alma/server-go/internal/cloudstt"
 	"github.com/yetone/alma/server-go/internal/jsonx"
 	"github.com/yetone/alma/server-go/internal/qqbotapi"
 	"github.com/yetone/alma/server-go/internal/qrpng"
@@ -53,7 +54,9 @@ type Config struct {
 	HTTP         func() *http.Client
 	Logf         func(string, ...any)
 	Now          func() time.Time
-	// Optional multi-bot bindings and interactive dispatchers.
+	// Optional multi-bot bindings, watchdog, STT fallback, and interactive dispatchers.
+	Generating      func(threadID string) bool
+	STT             *cloudstt.Service
 	ResolveGroupBot func(ctx context.Context, platform, chatID, text string) (botID, model, badge string, ok bool)
 	BoundChannel    chanbind.Resolver
 	Approvals       *toolapproval.Dispatcher
@@ -447,6 +450,22 @@ func (s *Service) Test(ctx context.Context, appID, secret string) error {
 		}
 	}
 	return nil
+}
+
+// GroupStatus returns heartbeat group patrol snapshots for active QQ groups.
+func (s *Service) GroupStatus() []any {
+	b := s.runningBridge()
+	if b == nil {
+		return []any{}
+	}
+	return b.groupStatus()
+}
+
+// ClearSkipped clears the heartbeat skipped counter for chatID.
+func (s *Service) ClearSkipped(chatID string) {
+	if b := s.runningBridge(); b != nil {
+		b.clearSkipped(chatID)
+	}
 }
 
 // Status returns GET /api/qqbot/status.

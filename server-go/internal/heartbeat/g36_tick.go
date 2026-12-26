@@ -450,7 +450,16 @@ func patrolText(in *tickIn, out *tickOut, hour int) (string, error) {
 		out.patrolled = append(out.patrolled, patrolled{key: key, chatID: chatID})
 	}
 	return "\n\n---\nGROUP CHAT PATROL (proactive scan — use Bash tool to respond):\n" + strings.Join(parts, "\n\n") +
-		"\n\nCommands (pick the right one based on group platform tag [telegram/discord/feishu]):\n  alma group send <chatId> \"<message>\"            — Telegram group\n  alma discord send <channelId> \"<message>\"       — Discord channel\n  alma feishu send <chatId> \"<message>\"            — Feishu group\n  alma group history <chatId> 20                   — view more context\n\nRULES:\n1. ALWAYS use `alma group send` / `alma discord send` / `alma feishu send` to reply — NEVER write text directly (that goes to owner's private chat!)\n2. Read chat history (`alma group history <chatId> 30`) BEFORE responding — never ask \"你们聊的啥\"\n3. Send AT MOST ONE message per group — never multiple messages in a row\n4. If unsure whether your reply adds value, DON'T SEND IT — silence > spam\n5. Double-check chatId matches the group you're responding to", nil
+		"\n\nCommands (pick the right one based on group platform tag [telegram/discord/feishu]):\n  alma group send <chatId> \"<message>\"            — Telegram group\n  alma discord send <channelId> \"<message>\"       — Discord channel\n  alma feishu send <chatId> \"<message>\"            — Feishu group\n  alma group history <chatId> 20                   — view more context" +
+		func() string {
+			for _, p := range parts {
+				if strings.Contains(p, " [qqbot]:") {
+					return "\n  alma qqbot send <group:openid> \"<message>\"      — QQBot group"
+				}
+			}
+			return ""
+		}() +
+		"\n\nRULES:\n1. ALWAYS use `alma group send` / `alma discord send` / `alma feishu send` to reply — NEVER write text directly (that goes to owner's private chat!)\n2. Read chat history (`alma group history <chatId> 30`) BEFORE responding — never ask \"你们聊的啥\"\n3. Send AT MOST ONE message per group — never multiple messages in a row\n4. If unsure whether your reply adds value, DON'T SEND IT — silence > spam\n5. Double-check chatId matches the group you're responding to", nil
 }
 
 // readJSONFile is JSON.parse(fs.readFileSync(p, 'utf-8')); ok=false: it

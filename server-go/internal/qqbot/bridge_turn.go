@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/coder/websocket"
@@ -15,18 +16,95 @@ import (
 	"github.com/yetone/alma/server-go/internal/threadshttp"
 )
 
+var watchdogTick = 30 * time.Second
+
+const (
+	watchdogIdleNormal = 5 * time.Minute
+	watchdogIdleTool   = 15 * time.Minute
+)
+
 type turn struct {
 	threadID     string
 	chatID       string
 	senderID     string
 	target       qqbotapi.Target
 	msgID        string
+	isGroup      bool
 	startedAt    time.Time
+	lastActivity int64
+	toolActive   bool
 	assistantID  string
 	botBadge     string
 	countedText  map[string]string
 	stream       *qqbotapi.StreamSession
 	streamOpened bool
+	stopWatch    chan struct{}
+	watchOnce    sync.Once
+}
+
+func (t *turn) stopWatchdog() {
+	if t == nil {
+		return
+	}
+	t.watchOnce.Do(func() {
+		if t.stopWatch != nil {
+			close(t.stopWatch)
+		}
+	})
+}
+
+func (b *bridge) startWatchdog(t *turn) {
+	go func() {
+		tick := watchdogTick
+		if tick <= 0 {
+			tick = 30 * time.Second
+		}
+		ticker := time.NewTicker(tick)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-b.ctx.Done():
+				return
+			case <-t.stopWatch:
+				return
+			case <-ticker.C:
+				b.mu.Lock()
+				cur := b.pending[t.threadID]
+				last := t.lastActivity
+				tool := t.toolActive
+				b.mu.Unlock()
+				if cur != t {
+					return
+				}
+				limit := watchdogIdleNormal
+				if tool {
+					limit = watchdogIdleTool
+				}
+				if time.Duration(b.nowMS()-last)*time.Millisecond < limit {
+					continue
+				}
+				if b.s.cfg.Generating != nil && b.s.cfg.Generating(t.threadID) {
+					continue
+				}
+				b.logf("turn watchdog fired for thread %s (idle >= %v)", t.threadID, limit)
+				b.mu.Lock()
+				aid := t.assistantID
+				b.mu.Unlock()
+				if aid == "" {
+					// No assistant row created for this turn: clean up without
+					// re-sending a stale earlier message from the thread.
+					if taken := b.take(t.threadID); taken != nil && taken.stream != nil {
+						actx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+						_ = taken.stream.Abort(actx)
+						cancel()
+					}
+					return
+				}
+				b.complete(t.threadID, aid)
+				return
+			}
+		}
+	}()
 }
 
 func (b *bridge) dispatch(ev *qqbotapi.MessageEvent, chatID, text string, images []string) error {
@@ -119,14 +197,17 @@ func (b *bridge) dispatch(ev *qqbotapi.MessageEvent, chatID, text string, images
 		return b.wsSend("steer_generation", steerData)
 	}
 	t := &turn{
-		threadID:    threadID,
-		chatID:      chatID,
-		senderID:    ev.SenderID(),
-		target:      ev.Target(),
-		msgID:       ev.ID,
-		startedAt:   b.s.cfg.Now(),
-		botBadge:    botBadge,
-		countedText: map[string]string{},
+		threadID:     threadID,
+		chatID:       chatID,
+		senderID:     ev.SenderID(),
+		target:       ev.Target(),
+		msgID:        ev.ID,
+		isGroup:      ev.IsGroup(),
+		startedAt:    b.s.cfg.Now(),
+		lastActivity: b.nowMS(),
+		botBadge:     botBadge,
+		countedText:  map[string]string{},
+		stopWatch:    make(chan struct{}),
 	}
 	if !ev.IsGroup() && curSet.Streaming {
 		replyID, seq := b.limiter.Next(ev.ID)
@@ -135,6 +216,7 @@ func (b *bridge) dispatch(ev *qqbotapi.MessageEvent, chatID, text string, images
 	}
 	b.pending[threadID] = t
 	b.mu.Unlock()
+	b.startWatchdog(t)
 
 	genData := obj(
 		"threadId", threadID,
@@ -146,7 +228,11 @@ func (b *bridge) dispatch(ev *qqbotapi.MessageEvent, chatID, text string, images
 	if botID != "" {
 		genData.Set("botId", botID)
 	}
-	return b.wsSend("generate_response", genData)
+	if err := b.wsSend("generate_response", genData); err != nil {
+		b.take(threadID)
+		return err
+	}
+	return nil
 }
 
 // Ephemeral injects channel context into the turn prompt.
@@ -288,16 +374,31 @@ func (b *bridge) handleWS(m *jsonx.Object) {
 		return
 	}
 	data := sub(m, "data")
+	typ := m.Val("type")
+	if typ == "subagent_message_added" || typ == "subagent_message_delta" || typ == "subagent_message_completed" {
+		if subTID := str(sub(data, "context").Val("threadId")); subTID != "" {
+			b.mu.Lock()
+			if t := b.pending[subTID]; t != nil {
+				t.lastActivity = b.nowMS()
+				t.toolActive = true
+			}
+			b.mu.Unlock()
+		}
+		return
+	}
 	threadID, _ := data.Val("threadId").(string)
 	if threadID == "" {
 		return
 	}
-	switch m.Val("type") {
+	switch typ {
 	case "message_added":
 		b.handleMessageAdded(threadID, data)
 	case "message_delta":
 		b.handleMessageDelta(threadID, data)
 	case "generation_completed":
+		if src := str(data.Val("source")); src != "" && src != Platform {
+			return
+		}
 		id, _ := data.Val("assistantMessageId").(string)
 		go b.complete(threadID, id)
 	case "generation_error":
@@ -376,7 +477,12 @@ func (b *bridge) handleMessageAdded(threadID string, data *jsonx.Object) {
 
 	b.mu.Lock()
 	t := b.pending[threadID]
-	if t == nil || t.stream == nil {
+	if t == nil {
+		b.mu.Unlock()
+		return
+	}
+	t.lastActivity = b.nowMS()
+	if t.stream == nil {
 		b.mu.Unlock()
 		return
 	}
@@ -416,23 +522,33 @@ func (b *bridge) handleMessageDelta(threadID string, data *jsonx.Object) {
 	mid := str(data.Val("messageId"))
 	deltas, _ := data.Val("deltas").([]any)
 	var sb strings.Builder
+	sawTool := false
 	for _, d := range deltas {
 		do, _ := jsonx.AsObject(d)
 		if do == nil {
 			continue
+		}
+		dt := str(do.Val("type"))
+		if strings.HasPrefix(dt, "tool") || (dt == "part_add" && strings.HasPrefix(str(sub(do, "part").Val("type")), "tool")) {
+			sawTool = true
 		}
 		if txt := extractDeltaText(do); txt != "" {
 			sb.WriteString(txt)
 		}
 	}
 	txt := sb.String()
-	if txt == "" {
-		return
-	}
 
 	b.mu.Lock()
 	t := b.pending[threadID]
-	if t == nil || t.stream == nil {
+	if t == nil {
+		b.mu.Unlock()
+		return
+	}
+	t.lastActivity = b.nowMS()
+	if sawTool {
+		t.toolActive = true
+	}
+	if t.stream == nil || txt == "" {
 		b.mu.Unlock()
 		return
 	}
@@ -453,12 +569,22 @@ func (b *bridge) handleMessageDelta(threadID string, data *jsonx.Object) {
 }
 
 func (b *bridge) expireStale() {
+	var expired []*turn
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	now := b.s.cfg.Now()
 	for id, t := range b.pending {
 		if now.Sub(t.startedAt) > turnMax {
+			expired = append(expired, t)
 			delete(b.pending, id)
+		}
+	}
+	b.mu.Unlock()
+	for _, t := range expired {
+		t.stopWatchdog()
+		if t.stream != nil {
+			actx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = t.stream.Abort(actx)
+			cancel()
 		}
 	}
 }
@@ -468,6 +594,9 @@ func (b *bridge) take(threadID string) *turn {
 	defer b.mu.Unlock()
 	t := b.pending[threadID]
 	delete(b.pending, threadID)
+	if t != nil {
+		t.stopWatchdog()
+	}
 	return t
 }
 
@@ -538,9 +667,36 @@ func (b *bridge) complete(threadID, assistantMessageID string) {
 
 	parts, _ := answer.Val("parts").([]any)
 	rawAnswer := AnswerText(parts)
+
+	// Suppress voluntary silence sentinels (NO_REPLY / SILENT_REPLY).
+	if chanops.IsSilentReply(rawAnswer) {
+		if t.stream != nil {
+			actx, cancel := context.WithTimeout(b.ctx, 5*time.Second)
+			_ = t.stream.Abort(actx)
+			cancel()
+		}
+		b.logf("suppressed silent reply for %s", t.chatID)
+		return
+	}
+
 	text, files := SplitFiles(rawAnswer)
 	if cut := cut16(text, maxReplyChars); cut != text {
 		text = cut + "\n…"
+	}
+
+	// Collect any additional files produced by tool calls (matches feishubridge).
+	already := map[string]bool{}
+	for _, f := range files {
+		already[f] = true
+	}
+	tctx, tcancel := b.opCtx()
+	extraFiles, _ := chanops.ToolResultFilesFor(tctx, db, threadID, answerID, already)
+	tcancel()
+	for _, ef := range extraFiles {
+		if !already[ef] {
+			already[ef] = true
+			files = append(files, ef)
+		}
 	}
 
 	if t.stream != nil {
@@ -551,7 +707,10 @@ func (b *bridge) complete(threadID, assistantMessageID string) {
 			b.rememberRef(ref, "Alma", rawAnswer)
 		}
 		if err == nil && (t.stream.Opened() || t.stream.SentText() != "") {
-			// Stream succeeded — only upload any extracted local files below.
+			// Stream succeeded — log, upload extracted + tool-result files, done.
+			if text != "" {
+				chanops.ChatLog(Platform, safeName(t.chatID), "[Alma]", text, true, "[Alma]", b.s.cfg.Now(), "")
+			}
 			b.sendFiles(t.target, t.msgID, files)
 			return
 		}
@@ -565,6 +724,9 @@ func (b *bridge) complete(threadID, assistantMessageID string) {
 			if rem != "" {
 				b.replyStatic(t.target, t.msgID, rem, nil)
 			}
+			if text != "" {
+				chanops.ChatLog(Platform, safeName(t.chatID), "[Alma]", text, true, "[Alma]", b.s.cfg.Now(), "")
+			}
 			b.sendFiles(t.target, t.msgID, files)
 			return
 		}
@@ -574,6 +736,10 @@ func (b *bridge) complete(threadID, assistantMessageID string) {
 	if text != "" {
 		if t.botBadge != "" && !strings.HasPrefix(strings.TrimSpace(text), t.botBadge) {
 			text = t.botBadge + "\n" + text
+		}
+		chanops.ChatLog(Platform, safeName(t.chatID), "[Alma]", text, true, "[Alma]", b.s.cfg.Now(), "")
+		if t.isGroup {
+			b.recordGroupReply(t.chatID)
 		}
 		b.replyStatic(t.target, t.msgID, text, nil)
 	}
@@ -590,6 +756,10 @@ func (b *bridge) fail(threadID, msg string) {
 		actx, cancel := context.WithTimeout(b.ctx, 5*time.Second)
 		_ = t.stream.Abort(actx)
 		cancel()
+	}
+	if t.isGroup && chanops.IsEmptyStreamError(msg) {
+		b.logf("suppressed empty-stream error in group %s: %s", t.chatID, msg)
+		return
 	}
 	b.replyStatic(t.target, t.msgID, "⚠️ "+msg, nil)
 }

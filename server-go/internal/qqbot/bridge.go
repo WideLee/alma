@@ -18,9 +18,11 @@ import (
 
 	"github.com/yetone/alma/server-go/internal/chanbind"
 	"github.com/yetone/alma/server-go/internal/chanops"
+	"github.com/yetone/alma/server-go/internal/cloudstt"
 	"github.com/yetone/alma/server-go/internal/jsonx"
 	"github.com/yetone/alma/server-go/internal/lazyre"
 	"github.com/yetone/alma/server-go/internal/qqbotapi"
+	"github.com/yetone/alma/server-go/internal/speechcfg"
 )
 
 type refEntry struct {
@@ -66,6 +68,10 @@ type bridge struct {
 	refOrder       []string
 	pendingQ       map[string]*pendingQuestion // chatID -> active AskUserQuestion
 	pendingA       map[string]pendingApproval  // reqID -> active tool approval
+	groupHist      map[string][]*jsonx.Object  // chatID -> recent group messages (max 20)
+	groupHistOrder []string                    // max 50 groups
+	groupLastReply map[string]int64            // chatID -> last bot reply timestamp ms
+	skipped        map[string]int              // chatID -> skipped group message count
 	unsubs         []func()
 
 	wsMu   sync.Mutex
@@ -89,9 +95,12 @@ func newBridge(s *Service, set Settings) *bridge {
 		lastMsg:   map[string]string{},
 		seen:      map[string]bool{},
 		refs:      map[string]refEntry{},
-		pendingQ:  map[string]*pendingQuestion{},
-		pendingA:  map[string]pendingApproval{},
-		wsOut:     make(chan []byte, 64),
+		pendingQ:       map[string]*pendingQuestion{},
+		pendingA:       map[string]pendingApproval{},
+		groupHist:      map[string][]*jsonx.Object{},
+		groupLastReply: map[string]int64{},
+		skipped:        map[string]int{},
+		wsOut:          make(chan []byte, 64),
 	}
 }
 
@@ -206,6 +215,7 @@ func (b *bridge) stop() {
 		}
 	}
 	for _, t := range pending {
+		t.stopWatchdog()
 		if t.stream != nil {
 			actx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			_ = t.stream.Abort(actx)
@@ -339,6 +349,9 @@ func (b *bridge) handleMessage(ev *qqbotapi.MessageEvent) error {
 
 	// Mention gate for non-@ group messages before recording blocked entries.
 	if !b.passesMentionGate(ev) {
+		if ev.IsGroup() && b.allowed(ev) {
+			b.noteSkippedGroup(ev.ChatID())
+		}
 		return nil
 	}
 
@@ -356,6 +369,15 @@ func (b *bridge) handleMessage(ev *qqbotapi.MessageEvent) error {
 		return nil
 	}
 
+	// Record allowed group activity for Heartbeat patrol.
+	if ev.IsGroup() {
+		from := ev.Author.Username
+		if from == "" {
+			from = ev.SenderID()
+		}
+		b.recordGroupMessage(ev.ChatID(), from, ev.CleanContent(), b.nowMS())
+	}
+
 	chatID := ev.ChatID()
 	if chatID == "" {
 		return nil
@@ -365,6 +387,15 @@ func (b *bridge) handleMessage(ev *qqbotapi.MessageEvent) error {
 	b.mu.Unlock()
 
 	text := ev.CleanContent()
+
+	// Append inbound message to shared Alma channel chat log.
+	if text != "" {
+		from := ev.Author.Username
+		if from == "" {
+			from = ev.SenderID()
+		}
+		chanops.ChatLog(Platform, safeName(chatID), from, text, false, "[Alma]", b.s.cfg.Now(), ev.ID)
+	}
 
 	// Cache inbound message index for future quotes.
 	if idx := ev.MsgIdx(); idx != "" && text != "" {
@@ -405,6 +436,8 @@ func (b *bridge) handleMessage(ev *qqbotapi.MessageEvent) error {
 				if err != nil {
 					b.logf("voice download failed: %v", err)
 					notes = append(notes, "[用户发送了一段语音，但未返回转写文本且下载失败]")
+				} else if tr := b.transcribeCloudSTT(p); tr != "" {
+					notes = append(notes, "[语音]: "+tr)
 				} else {
 					notes = append(notes, "[用户发送了一段语音文件: "+p+"]")
 				}
@@ -550,6 +583,131 @@ func setBoundedMap(m map[string]string, order *[]string, k, v string, max int) {
 		*order = append(*order, k)
 	}
 	m[k] = v
+}
+
+func (b *bridge) transcribeCloudSTT(audioPath string) string {
+	if b.s.cfg.STT == nil {
+		return ""
+	}
+	ctx, cancel := b.opCtx()
+	st := b.s.settings(ctx)
+	cancel()
+	if speechcfg.CloudSTT(st) == "" {
+		return ""
+	}
+	tctx, tcancel := context.WithTimeout(b.ctx, 2*time.Minute)
+	defer tcancel()
+	out, err := b.s.cfg.STT.TranscribeFile(tctx, audioPath)
+	if err != nil {
+		if !errors.Is(err, cloudstt.ErrDefer) {
+			b.logf("cloud STT failed: %v", err)
+		}
+		return ""
+	}
+	if out != nil {
+		return strings.TrimSpace(out.Text)
+	}
+	return ""
+}
+
+const (
+	maxTrackedGroups    = 50
+	maxGroupHistPerChat = 20
+)
+
+func (b *bridge) ensureGroupOrderLocked(chatID string) {
+	if _, exists := b.groupHist[chatID]; exists {
+		return
+	}
+	if len(b.groupHistOrder) >= maxTrackedGroups {
+		oldest := b.groupHistOrder[0]
+		b.groupHistOrder = b.groupHistOrder[1:]
+		delete(b.groupHist, oldest)
+		delete(b.groupLastReply, oldest)
+		delete(b.skipped, oldest)
+	}
+	b.groupHistOrder = append(b.groupHistOrder, chatID)
+	b.groupHist[chatID] = nil
+}
+
+func (b *bridge) recordGroupMessage(chatID, from, text string, ts int64) {
+	if chatID == "" {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.ensureGroupOrderLocked(chatID)
+	list := append(b.groupHist[chatID], obj("from", from, "text", cut16(text, 200), "timestamp", float64(ts)))
+	if len(list) > maxGroupHistPerChat {
+		list = list[len(list)-maxGroupHistPerChat:]
+	}
+	b.groupHist[chatID] = list
+}
+
+func (b *bridge) recordGroupReply(chatID string) {
+	if chatID == "" {
+		return
+	}
+	b.mu.Lock()
+	b.ensureGroupOrderLocked(chatID)
+	b.groupLastReply[chatID] = b.nowMS()
+	b.mu.Unlock()
+}
+
+func (b *bridge) noteSkippedGroup(chatID string) {
+	if chatID == "" {
+		return
+	}
+	b.mu.Lock()
+	b.ensureGroupOrderLocked(chatID)
+	b.skipped[chatID]++
+	b.mu.Unlock()
+}
+
+func (b *bridge) groupStatus() []any {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	now := float64(b.nowMS())
+	out := make([]any, 0, len(b.groupHistOrder))
+	for _, id := range b.groupHistOrder {
+		h := b.groupHist[id]
+		recent := make([]any, 0, min(len(h), 10))
+		start := 0
+		if len(h) > 10 {
+			start = len(h) - 10
+		}
+		for _, m := range h[start:] {
+			recent = append(recent, m)
+		}
+		var lastReply any
+		var minsSinceReply any
+		if lr := b.groupLastReply[id]; lr > 0 {
+			lastReply = float64(lr)
+			minsSinceReply = int64((now - float64(lr)) / 60000)
+		}
+		var minsSinceMsg any
+		if len(h) > 0 {
+			if ts := jsonx.ToNumber(h[len(h)-1].Val("timestamp")); ts > 0 {
+				minsSinceMsg = int64((now - ts) / 60000)
+			}
+		}
+		out = append(out, obj(
+			"chatId", id,
+			"platform", Platform,
+			"skippedCount", float64(b.skipped[id]),
+			"recentMessages", recent,
+			"lastBotReply", lastReply,
+			"minutesSinceLastBotReply", minsSinceReply,
+			"minutesSinceLastMessage", minsSinceMsg,
+		))
+	}
+	return out
+}
+
+func (b *bridge) clearSkipped(chatID string) {
+	b.mu.Lock()
+	delete(b.skipped, chatID)
+	b.mu.Unlock()
 }
 
 func (b *bridge) hasChatThread(chatID, threadID string) bool {

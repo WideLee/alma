@@ -87,8 +87,8 @@ Only the user can create/delete bots or assign bots into external groups and Tea
 alma bot propose "Security Auditor" --slug sec --description "Reviews PRs and threat models" --reason "Recurring security reviews across repos"
 ```
 
-The user can add bots to Team channels or Telegram/Discord/Feishu/WeChat groups from Settings → Personal agent (Bots) or via:
+The user can add bots to Team channels or Telegram/Discord/Feishu/WeChat/QQ groups from Settings → Personal agent (Bots) or via:
 
 ```bash
-alma bot join-group <slug> --platform <team|telegram|discord|feishu|lark|weixin> --target <channelOrChatId> --mode on_mention
+alma bot join-group <slug> --platform <team|telegram|discord|feishu|lark|weixin|qqbot> --target <channelOrChatId> --mode on_mention
 ```
