@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -101,9 +102,14 @@ func (g *Gateway) Run(ctx context.Context) {
 	if wait <= 0 {
 		wait = 2 * time.Second
 	}
+	maxDelay := 60 * time.Second
+	if g.Backoff <= 0 {
+		maxDelay = 120 * time.Second
+	}
 	delay := wait
+	dialFails := 0
 	for ctx.Err() == nil {
-		up, fatal, err := g.once(ctx)
+		up, fatal, dialFailed, gwURL, err := g.once(ctx)
 		if ctx.Err() != nil {
 			return
 		}
@@ -116,33 +122,49 @@ func (g *Gateway) Run(ctx context.Context) {
 		if fatal {
 			return
 		}
+		if dialFailed {
+			dialFails++
+			if dialFails >= 2 && gwURL != "" {
+				g.Client.InvalidateGatewayIf(gwURL)
+				dialFails = 0
+			}
+		} else {
+			dialFails = 0
+		}
 		if up {
 			delay = wait
 		}
+		var apiErr *APIError
+		if g.Backoff <= 0 && errors.As(err, &apiErr) && apiErr.IsRateLimit() && delay < 15*time.Second {
+			delay = 15 * time.Second
+		}
 		g.sleep(ctx, delay)
-		delay = min(delay*2, 60*time.Second)
+		delay = min(delay*2, maxDelay)
 	}
 }
 
-func (g *Gateway) once(ctx context.Context) (up, fatal bool, err error) {
+func (g *Gateway) once(ctx context.Context) (up, fatal, dialFailed bool, gwURL string, err error) {
 	if g.Client == nil {
-		return false, true, errors.New("qqbotapi: nil client")
+		return false, true, false, "", errors.New("qqbotapi: nil client")
 	}
 	dctx, dcancel := context.WithTimeout(ctx, 20*time.Second)
-	gwURL, err := g.Client.GetGateway(dctx)
+	gwURL, err = g.Client.GetGateway(dctx)
 	if err != nil {
 		dcancel()
-		return false, false, err
+		return false, false, false, "", err
 	}
 	tok, err := g.Client.Token(dctx)
 	if err != nil {
 		dcancel()
-		return false, false, err
+		return false, false, false, gwURL, err
 	}
-	conn, _, err := websocket.Dial(dctx, gwURL, &websocket.DialOptions{HTTPClient: g.Client.httpClient()})
+	conn, _, err := websocket.Dial(dctx, gwURL, &websocket.DialOptions{
+		HTTPClient: g.Client.httpClient(),
+		HTTPHeader: http.Header{"User-Agent": {g.Client.userAgent()}},
+	})
 	dcancel()
 	if err != nil {
-		return false, false, err
+		return false, false, true, gwURL, err
 	}
 	defer conn.CloseNow()
 	conn.SetReadLimit(16 << 20)
@@ -216,21 +238,21 @@ func (g *Gateway) once(ctx context.Context) (up, fatal bool, err error) {
 		_, raw, err := conn.Read(ctx)
 		if err != nil {
 			if e := dead.Load(); e != nil {
-				return up, false, *e
+				return up, false, false, gwURL, *e
 			}
 			switch status := websocket.CloseStatus(err); status {
 			case websocket.StatusCode(4004):
 				g.Client.invalidateTokenIf(tok)
 				g.clearSession()
-				return up, false, fmt.Errorf("qqbotapi: gateway auth failed (4004): %w", err)
+				return up, false, false, gwURL, fmt.Errorf("qqbotapi: gateway auth failed (4004): %w", err)
 			case websocket.StatusCode(4914):
-				return up, true, errors.New("qqbotapi: bot is delisted or sandbox-only (4914)")
+				return up, true, false, gwURL, errors.New("qqbotapi: bot is delisted or sandbox-only (4914)")
 			case websocket.StatusCode(4915):
-				return up, true, errors.New("qqbotapi: bot is banned (4915)")
+				return up, true, false, gwURL, errors.New("qqbotapi: bot is banned (4915)")
 			case websocket.StatusCode(4009):
-				return up, false, errors.New("qqbotapi: session timed out (4009)")
+				return up, false, false, gwURL, errors.New("qqbotapi: session timed out (4009)")
 			}
-			return up, false, err
+			return up, false, false, gwURL, err
 		}
 		var pkt wsPacket
 		if err := json.Unmarshal(raw, &pkt); err != nil {
@@ -257,7 +279,7 @@ func (g *Gateway) once(ctx context.Context) (up, fatal bool, err error) {
 						"seq":        seq,
 					},
 				}); err != nil {
-					return up, false, err
+					return up, false, false, gwURL, err
 				}
 			} else {
 				if err := sendJSON(map[string]any{
@@ -266,10 +288,10 @@ func (g *Gateway) once(ctx context.Context) (up, fatal bool, err error) {
 						"token":      "QQBot " + tok,
 						"intents":    g.intents(),
 						"shard":      []int{0, 1},
-						"properties": map[string]string{"$os": "alma", "$browser": "alma-go", "$device": "alma-go"},
+						"properties": map[string]string{"$os": "alma", "$browser": "alma-qqbot", "$device": "alma"},
 					},
 				}); err != nil {
-					return up, false, err
+					return up, false, false, gwURL, err
 				}
 			}
 			startHeartbeat(time.Duration(hello.HeartbeatInterval) * time.Millisecond)
@@ -286,7 +308,7 @@ func (g *Gateway) once(ctx context.Context) (up, fatal bool, err error) {
 			_ = sendJSON(map[string]any{"op": opHeartbeat, "d": d})
 
 		case opReconnect:
-			return up, false, errors.New("qqbotapi: gateway requested reconnect")
+			return up, false, false, gwURL, errors.New("qqbotapi: gateway requested reconnect")
 
 		case opInvalidSession:
 			var resumable bool
@@ -294,7 +316,7 @@ func (g *Gateway) once(ctx context.Context) (up, fatal bool, err error) {
 			if !resumable {
 				g.clearSession()
 			}
-			return up, false, errors.New("qqbotapi: invalid session")
+			return up, false, false, gwURL, errors.New("qqbotapi: invalid session")
 
 		case opDispatch:
 			switch pkt.T {

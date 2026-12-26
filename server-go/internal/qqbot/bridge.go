@@ -95,6 +95,18 @@ func newBridge(s *Service, set Settings) *bridge {
 	}
 }
 
+func (b *bridge) settings() Settings {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.set
+}
+
+func (b *bridge) updateSettings(set Settings) {
+	b.mu.Lock()
+	b.set = set
+	b.mu.Unlock()
+}
+
 func (b *bridge) logf(format string, args ...any) {
 	b.s.cfg.Logf("[QQBot] "+format, args...)
 }
@@ -133,7 +145,7 @@ func (b *bridge) start() {
 	b.startedAt = b.nowMS()
 	b.mu.Unlock()
 
-	if b.set.InteractiveApproval {
+	if b.settings().InteractiveApproval {
 		b.subscribeInteractions()
 	}
 
@@ -273,30 +285,32 @@ func (b *bridge) lookupRef(idx string) (refEntry, bool) {
 }
 
 func (b *bridge) allowed(ev *qqbotapi.MessageEvent) bool {
-	if !b.set.AllowlistOnly {
+	set := b.settings()
+	if !set.AllowlistOnly {
 		return true
 	}
 	if ev.IsGroup() {
 		gid := ev.GroupOpenID
 		prefixed := qqbotapi.FormatChatID(qqbotapi.ScopeGroup, gid)
-		return slices.Contains(b.set.AllowedChatIDs, gid) || slices.Contains(b.set.AllowedChatIDs, prefixed)
+		return slices.Contains(set.AllowedChatIDs, gid) || slices.Contains(set.AllowedChatIDs, prefixed)
 	}
 	uid := ev.SenderID()
 	prefixed := qqbotapi.FormatChatID(qqbotapi.ScopeC2C, uid)
-	return slices.Contains(b.set.AllowedUserIDs, uid) || slices.Contains(b.set.AllowedUserIDs, prefixed)
+	return slices.Contains(set.AllowedUserIDs, uid) || slices.Contains(set.AllowedUserIDs, prefixed)
 }
 
 func (b *bridge) passesMentionGate(ev *qqbotapi.MessageEvent) bool {
 	if !ev.IsGroup() || ev.IsMention() {
 		return true
 	}
+	set := b.settings()
 	// Non-@ GROUP_MESSAGE_CREATE: allow when global requireMention=false or group is in noMentionChatIds.
-	if !b.set.RequireMention {
+	if !set.RequireMention {
 		return true
 	}
 	gid := ev.GroupOpenID
 	prefixed := qqbotapi.FormatChatID(qqbotapi.ScopeGroup, gid)
-	return slices.Contains(b.set.NoMentionChatIDs, gid) || slices.Contains(b.set.NoMentionChatIDs, prefixed)
+	return slices.Contains(set.NoMentionChatIDs, gid) || slices.Contains(set.NoMentionChatIDs, prefixed)
 }
 
 func (b *bridge) handleMessage(ev *qqbotapi.MessageEvent) error {

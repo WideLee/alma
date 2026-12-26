@@ -66,7 +66,7 @@ func (b *bridge) handleCommand(ev *qqbotapi.MessageEvent, chatID, text string) (
 		if arg == "" {
 			cur := b.threadModel(tid)
 			if cur == nil || cur == "" {
-				cur = b.set.DefaultModel
+				cur = b.settings().DefaultModel
 			}
 			if cur == nil || cur == "" {
 				b.replyStatic(target, ev.ID, "当前未设置独立模型，使用 Alma 全局默认模型。\n用法：/model provider:model", nil)

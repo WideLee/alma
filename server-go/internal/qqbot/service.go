@@ -57,10 +57,11 @@ type Config struct {
 	BoundChannel chanbind.Resolver
 	Approvals    *toolapproval.Dispatcher
 	Questions    *userquestion.Dispatcher
-	// Optional endpoint overrides for tests.
+	// Optional endpoint overrides for tests and custom User-Agent.
 	APIBase     string
 	TokenBase   string
 	ConnectBase string
+	UserAgent   string
 	BindSource  string
 	Backoff     time.Duration
 	QRPoll      time.Duration
@@ -164,6 +165,11 @@ func obj(kv ...any) *jsonx.Object {
 	return o
 }
 
+type gwCacheEntry struct {
+	url string
+	exp time.Time
+}
+
 // Service owns the running QQBot bridge and QR bind state machine.
 type Service struct {
 	cfg     Config
@@ -172,6 +178,9 @@ type Service struct {
 	closed  bool
 	b       *bridge
 	blocked []*jsonx.Object
+
+	gwMu    sync.Mutex
+	gwCache map[string]gwCacheEntry
 
 	qrMu     sync.Mutex
 	qrPhase  string // idle | waiting | saving | completed | expired | failed
@@ -202,17 +211,84 @@ func New(cfg Config) *Service {
 	return &Service{cfg: cfg, qrPhase: "idle"}
 }
 
+func (s *Service) gwCacheKey(appID string) string {
+	base := strings.TrimRight(strings.TrimSpace(s.cfg.APIBase), "/")
+	if base == "" {
+		base = qqbotapi.DefaultAPIBase
+	}
+	return base + "|" + strings.TrimSpace(appID)
+}
+
+func (s *Service) cachedGateway(appID string) string {
+	u, _ := s.cachedGatewayEntry(appID)
+	return u
+}
+
+func (s *Service) cachedGatewayEntry(appID string) (string, time.Time) {
+	if strings.TrimSpace(appID) == "" {
+		return "", time.Time{}
+	}
+	s.gwMu.Lock()
+	defer s.gwMu.Unlock()
+	e, ok := s.gwCache[s.gwCacheKey(appID)]
+	if !ok || e.url == "" || !s.cfg.Now().Before(e.exp) {
+		return "", time.Time{}
+	}
+	return e.url, e.exp
+}
+
+func (s *Service) deleteGateway(appID, old string) {
+	if strings.TrimSpace(appID) == "" || strings.TrimSpace(old) == "" {
+		return
+	}
+	key := s.gwCacheKey(appID)
+	s.gwMu.Lock()
+	if e, ok := s.gwCache[key]; ok && e.url == old {
+		delete(s.gwCache, key)
+	}
+	s.gwMu.Unlock()
+}
+
+func (s *Service) storeGateway(appID, url string) {
+	if strings.TrimSpace(appID) == "" || strings.TrimSpace(url) == "" {
+		return
+	}
+	s.gwMu.Lock()
+	if s.gwCache == nil {
+		s.gwCache = map[string]gwCacheEntry{}
+	}
+	s.gwCache[s.gwCacheKey(appID)] = gwCacheEntry{
+		url: url,
+		exp: s.cfg.Now().Add(qqbotapi.DefaultGatewayTTL),
+	}
+	s.gwMu.Unlock()
+}
+
 func (s *Service) newAPI(appID, secret string) *qqbotapi.Client {
-	return &qqbotapi.Client{
-		AppID:       strings.TrimSpace(appID),
+	id := strings.TrimSpace(appID)
+	c := &qqbotapi.Client{
+		AppID:       id,
 		AppSecret:   strings.TrimSpace(secret),
 		HTTP:        s.cfg.HTTP(),
 		APIBase:     s.cfg.APIBase,
 		TokenBase:   s.cfg.TokenBase,
 		ConnectBase: s.cfg.ConnectBase,
+		UserAgent:   s.cfg.UserAgent,
 		Now:         s.cfg.Now,
 		Logf:        s.cfg.Logf,
 	}
+	if cached, exp := s.cachedGatewayEntry(id); cached != "" {
+		c.SetGatewayURLWithExpiry(cached, exp)
+	}
+	if id != "" {
+		c.OnGateway = func(u string) {
+			s.storeGateway(id, u)
+		}
+		c.OnGatewayInvalidate = func(old string) {
+			s.deleteGateway(id, old)
+		}
+	}
+	return c
 }
 
 func (s *Service) settings(ctx context.Context) *jsonx.Object {
@@ -234,7 +310,7 @@ func (s *Service) InteractiveEnabled() bool {
 		return false
 	}
 	b := s.runningBridge()
-	return b != nil && b.set.InteractiveApproval
+	return b != nil && b.settings().InteractiveApproval
 }
 
 // Boot starts the bot if settings.qqbot is enabled with credentials.
@@ -271,18 +347,33 @@ func (s *Service) initialize() {
 	go b.start()
 }
 
-// SettingsWritten restarts the bot when settings.qqbot changes.
+// SettingsWritten applies settings.qqbot changes. Non-connection options
+// (streaming, markdownSupport, defaultModel, allowlist, mention rules) are
+// hot-updated in-place without reconnecting to QQ's Gateway.
 func (s *Service) SettingsWritten(previous, current *jsonx.Object) {
 	if s == nil || current == nil {
 		return
 	}
-	var prev any
+	var prevRaw any
 	if previous != nil {
-		prev = previous.Val(Platform)
+		prevRaw = previous.Val(Platform)
 	}
-	if jsonx.MarshalString(prev) != jsonx.MarshalString(current.Val(Platform)) {
-		s.Restart()
+	if jsonx.MarshalString(prevRaw) == jsonx.MarshalString(current.Val(Platform)) {
+		return
 	}
+	prev := ReadSettings(previous)
+	cur := ReadSettings(current)
+	connChanged := prev.Enabled != cur.Enabled ||
+		prev.AppID != cur.AppID ||
+		prev.ClientSecret != cur.ClientSecret ||
+		prev.InteractiveApproval != cur.InteractiveApproval
+	if !connChanged {
+		if b := s.runningBridge(); b != nil {
+			b.updateSettings(cur)
+			return
+		}
+	}
+	s.Restart()
 }
 
 // Restart stops and restarts the bot from stored settings.
@@ -339,13 +430,22 @@ func (s *Service) Running() *qqbotapi.Client {
 	return nil
 }
 
-// Test verifies AppID and AppSecret by obtaining a token and gateway URL.
+// Test verifies AppID and AppSecret by obtaining an access token, only
+// calling /gateway if no gateway URL is cached yet for this AppID.
 func (s *Service) Test(ctx context.Context, appID, secret string) error {
 	if strings.TrimSpace(appID) == "" || strings.TrimSpace(secret) == "" {
 		return errors.New("AppID and AppSecret are required")
 	}
-	_, err := s.newAPI(appID, secret).GetGateway(ctx)
-	return err
+	api := s.newAPI(appID, secret)
+	if _, err := api.Token(ctx); err != nil {
+		return err
+	}
+	if s.cachedGateway(appID) == "" {
+		if _, err := api.GetGateway(ctx); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Status returns GET /api/qqbot/status.

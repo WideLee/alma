@@ -15,6 +15,8 @@ import (
 
 func TestGatewayLifecycleAndResume(t *testing.T) {
 	var connCount atomic.Int32
+	var gwCalls atomic.Int32
+	var wsUA atomic.Value
 	gotIdentify := make(chan int, 1)
 	gotResume := make(chan string, 1)
 
@@ -24,9 +26,11 @@ func TestGatewayLifecycleAndResume(t *testing.T) {
 		_, _ = w.Write([]byte(`{"access_token":"tok","expires_in":7200}`))
 	})
 	mux.HandleFunc("/gateway", func(w http.ResponseWriter, r *http.Request) {
+		gwCalls.Add(1)
 		_, _ = w.Write([]byte(`{"url":"` + wsURL + `"}`))
 	})
 	mux.HandleFunc("/ws", func(w http.ResponseWriter, r *http.Request) {
+		wsUA.Store(r.Header.Get("User-Agent"))
 		n := connCount.Add(1)
 		conn, err := websocket.Accept(w, r, nil)
 		if err != nil {
@@ -111,5 +115,11 @@ func TestGatewayLifecycleAndResume(t *testing.T) {
 	}
 	if sid := <-gotResume; sid != "sess-42" {
 		t.Fatalf("expected resume session sess-42, got %q", sid)
+	}
+	if gwCalls.Load() != 1 {
+		t.Fatalf("expected cached /gateway reused across resume (1 call), got %d", gwCalls.Load())
+	}
+	if got, _ := wsUA.Load().(string); got != DefaultUserAgent {
+		t.Fatalf("expected WS handshake User-Agent %q, got %q", DefaultUserAgent, got)
 	}
 }

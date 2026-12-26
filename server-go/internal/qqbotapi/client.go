@@ -36,6 +36,10 @@ const (
 
 	maxAPIResponseBytes = 4 << 20
 	tokenRefreshMargin  = 5 * time.Minute
+	// DefaultGatewayTTL is how long a fetched /gateway URL is cached.
+	DefaultGatewayTTL = 24 * time.Hour
+	// DefaultUserAgent identifies Alma QQBot requests to QQ Open Platform.
+	DefaultUserAgent = "Alma/1.0 QQBot/1.0"
 )
 
 // Target identifies a C2C user or a QQ group.
@@ -103,12 +107,14 @@ func (e *APIError) Error() string {
 	return fmt.Sprintf("QQBot API %d on %s: %s", e.Status, e.Path, msg)
 }
 
-// IsRateLimit reports whether the error represents a rate limit (HTTP 429 or code 50002).
+// IsRateLimit reports whether the error represents a rate limit (HTTP 429,
+// code 50002, or gateway frequency limit code 100017).
 func (e *APIError) IsRateLimit() bool {
-	return e.Status == http.StatusTooManyRequests || e.Code == 50002
+	return e.Status == http.StatusTooManyRequests || e.Code == 50002 || e.Code == 100017
 }
 
-// Client is a QQ Bot OpenAPI v2 HTTP client with automatic access token caching.
+// Client is a QQ Bot OpenAPI v2 HTTP client with automatic access token and
+// gateway URL caching.
 type Client struct {
 	AppID       string
 	AppSecret   string
@@ -117,13 +123,19 @@ type Client struct {
 	TokenBase   string // "": DefaultTokenBase
 	ConnectBase string // "": DefaultConnectBase
 	UserAgent   string
-	Now         func() time.Time
+	GatewayTTL          time.Duration // <=0: DefaultGatewayTTL
+	OnGateway           func(url string)
+	OnGatewayInvalidate func(oldURL string)
+	Now                 func() time.Time
 	Logf        func(string, ...any)
 
-	mu        sync.Mutex
-	refreshMu sync.Mutex // serializes token fetches (prevents thundering herd)
-	token     string
-	expires   time.Time
+	mu         sync.Mutex
+	refreshMu  sync.Mutex // serializes token fetches (prevents thundering herd)
+	gwMu       sync.Mutex // serializes /gateway fetches
+	token      string
+	expires    time.Time
+	gatewayURL string
+	gatewayExp time.Time
 }
 
 var defaultHTTPClient = &http.Client{Timeout: 60 * time.Second}
@@ -164,7 +176,14 @@ func (c *Client) userAgent() string {
 	if c.UserAgent != "" {
 		return c.UserAgent
 	}
-	return "alma-qqbot/1.0"
+	return DefaultUserAgent
+}
+
+func (c *Client) gatewayTTL() time.Duration {
+	if c.GatewayTTL > 0 {
+		return c.GatewayTTL
+	}
+	return DefaultGatewayTTL
 }
 
 type flexInt64 int64
@@ -374,8 +393,73 @@ func (c *Client) callWithToken(ctx context.Context, token, method, path string, 
 	return nil
 }
 
-// GetGateway retrieves the WebSocket gateway URL.
+// SetGatewayURL seeds the cached WebSocket gateway URL with GatewayTTL.
+func (c *Client) SetGatewayURL(u string) {
+	c.SetGatewayURLWithExpiry(u, c.now().Add(c.gatewayTTL()))
+}
+
+// SetGatewayURLWithExpiry seeds the cached WebSocket gateway URL preserving an
+// existing expiry timestamp (avoiding infinite TTL extension across restarts).
+func (c *Client) SetGatewayURLWithExpiry(u string, exp time.Time) {
+	u = strings.TrimSpace(u)
+	if u == "" || !c.now().Before(exp) {
+		return
+	}
+	c.mu.Lock()
+	c.gatewayURL = u
+	c.gatewayExp = exp
+	c.mu.Unlock()
+}
+
+// InvalidateGateway clears the cached gateway URL.
+func (c *Client) InvalidateGateway() {
+	c.mu.Lock()
+	old := c.gatewayURL
+	c.gatewayURL = ""
+	c.gatewayExp = time.Time{}
+	cb := c.OnGatewayInvalidate
+	c.mu.Unlock()
+	if old != "" && cb != nil {
+		cb(old)
+	}
+}
+
+// InvalidateGatewayIf clears the cached gateway URL only if it matches old.
+func (c *Client) InvalidateGatewayIf(old string) {
+	c.mu.Lock()
+	matched := c.gatewayURL == old && old != ""
+	if matched {
+		c.gatewayURL = ""
+		c.gatewayExp = time.Time{}
+	}
+	cb := c.OnGatewayInvalidate
+	c.mu.Unlock()
+	if matched && cb != nil {
+		cb(old)
+	}
+}
+
+// GetGateway retrieves the WebSocket gateway URL, reusing a cached value for
+// GatewayTTL (default 24h) to avoid hitting QQ's /gateway rate limit (100017).
 func (c *Client) GetGateway(ctx context.Context) (string, error) {
+	c.mu.Lock()
+	if c.gatewayURL != "" && c.now().Before(c.gatewayExp) {
+		u := c.gatewayURL
+		c.mu.Unlock()
+		return u, nil
+	}
+	c.mu.Unlock()
+
+	c.gwMu.Lock()
+	defer c.gwMu.Unlock()
+	c.mu.Lock()
+	if c.gatewayURL != "" && c.now().Before(c.gatewayExp) {
+		u := c.gatewayURL
+		c.mu.Unlock()
+		return u, nil
+	}
+	c.mu.Unlock()
+
 	var out struct {
 		URL string `json:"url"`
 	}
@@ -384,6 +468,14 @@ func (c *Client) GetGateway(ctx context.Context) (string, error) {
 	}
 	if out.URL == "" {
 		return "", errors.New("qqbotapi: empty gateway url")
+	}
+	c.mu.Lock()
+	c.gatewayURL = out.URL
+	c.gatewayExp = c.now().Add(c.gatewayTTL())
+	onGW := c.OnGateway
+	c.mu.Unlock()
+	if onGW != nil {
+		onGW(out.URL)
 	}
 	return out.URL, nil
 }

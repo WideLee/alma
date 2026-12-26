@@ -1902,6 +1902,10 @@ func New(cfg Config) *Server {
 			s.Dingtalk.SettingsWritten(previous, current)
 		}
 	}
+	qqUA := "Alma/1.0 QQBot/1.0"
+	if v := strings.TrimSpace(s.serverVersion()); v != "" {
+		qqUA = "Alma/" + v + " QQBot/1.0"
+	}
 	s.QQBot = qqbot.New(qqbot.Config{
 		DB:       s.DB,
 		Settings: s.Settings.Stored,
@@ -1916,6 +1920,7 @@ func New(cfg Config) *Server {
 		DataDir:      s.cfg.DataDir,
 		WSURL:        func() string { return "ws://127.0.0.1:" + strconv.Itoa(cfg.PublicPort) + "/ws/threads" },
 		HTTP:         func() *http.Client { return providers.GlobalClient(s.DB) },
+		UserAgent:    qqUA,
 		Logf:         log.Printf,
 		BoundChannel: s.boundChannel,
 		Approvals:    s.Approvals,

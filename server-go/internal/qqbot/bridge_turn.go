@@ -23,6 +23,7 @@ type turn struct {
 	msgID        string
 	startedAt    time.Time
 	assistantID  string
+	countedText  map[string]string
 	stream       *qqbotapi.StreamSession
 	streamOpened bool
 }
@@ -32,9 +33,10 @@ func (b *bridge) dispatch(ev *qqbotapi.MessageEvent, chatID, text string, images
 	st := b.s.settings(ctx)
 	cancel()
 
+	curSet := b.settings()
 	var own any
-	if b.set.DefaultModel != "" {
-		own = b.set.DefaultModel
+	if curSet.DefaultModel != "" {
+		own = curSet.DefaultModel
 	}
 	defaultModel := or(own, sub(st, "chat").Val("defaultModel"))
 	var workspaceID any
@@ -95,16 +97,18 @@ func (b *bridge) dispatch(ev *qqbotapi.MessageEvent, chatID, text string, images
 		))
 	}
 	t := &turn{
-		threadID:  threadID,
-		chatID:    chatID,
-		senderID:  ev.SenderID(),
-		target:    ev.Target(),
-		msgID:     ev.ID,
-		startedAt: b.s.cfg.Now(),
+		threadID:    threadID,
+		chatID:      chatID,
+		senderID:    ev.SenderID(),
+		target:      ev.Target(),
+		msgID:       ev.ID,
+		startedAt:   b.s.cfg.Now(),
+		countedText: map[string]string{},
 	}
-	if !ev.IsGroup() && b.set.Streaming && b.set.MarkdownSupport {
+	if !ev.IsGroup() && curSet.Streaming {
 		replyID, seq := b.limiter.Next(ev.ID)
 		t.stream = b.api.NewStreamSession(ev.SenderID(), replyID, seq, 400*time.Millisecond)
+		t.stream.PlainText = !curSet.MarkdownSupport
 	}
 	b.pending[threadID] = t
 	b.mu.Unlock()
@@ -289,7 +293,35 @@ func (b *bridge) handleWS(m *jsonx.Object) {
 	b.expireStale()
 }
 
+func isReplyTextPart(t string) bool { return t == "text" || t == "output_text" }
+
+func extractDeltaText(d *jsonx.Object) string {
+	switch str(d.Val("type")) {
+	case "text_append":
+		if isReplyTextPart(str(d.Val("partType"))) {
+			return str(d.Val("text"))
+		}
+	case "part_add":
+		part := sub(d, "part")
+		if part != nil && !jsonx.Truthy(part.Val("parentToolCallId")) && isReplyTextPart(str(part.Val("type"))) {
+			return str(part.Val("text"))
+		}
+	case "text-delta":
+		txt := str(d.Val("textDelta"))
+		if txt == "" {
+			txt = str(d.Val("delta"))
+		}
+		if txt == "" {
+			txt = str(d.Val("text"))
+		}
+		return txt
+	}
+	return ""
+}
+
 // handleMessageAdded captures initial assistant text emitted before message_delta.
+// Alma's broadcast puts the storage row ID in data.id (matching message_delta.messageId),
+// and diffs later deltas against that opening snapshot.
 func (b *bridge) handleMessageAdded(threadID string, data *jsonx.Object) {
 	if jsonx.Truthy(data.Val("parentToolCallId")) {
 		return
@@ -298,18 +330,10 @@ func (b *bridge) handleMessageAdded(threadID string, data *jsonx.Object) {
 	if msg == nil || msg.Val("role") != "assistant" {
 		return
 	}
-	b.mu.Lock()
-	t := b.pending[threadID]
-	if t == nil || t.stream == nil {
-		b.mu.Unlock()
-		return
+	id := str(data.Val("id"))
+	if id == "" {
+		id = str(msg.Val("id"))
 	}
-	if id := str(msg.Val("id")); id != "" {
-		t.assistantID = id
-	}
-	stream := t.stream
-	b.mu.Unlock()
-
 	parts, _ := msg.Val("parts").([]any)
 	var sb strings.Builder
 	for _, p := range parts {
@@ -317,13 +341,44 @@ func (b *bridge) handleMessageAdded(threadID string, data *jsonx.Object) {
 		if po == nil || jsonx.Truthy(po.Val("parentToolCallId")) {
 			continue
 		}
-		typ := str(po.Val("type"))
-		if typ == "text" || typ == "output_text" {
+		if isReplyTextPart(str(po.Val("type"))) {
 			sb.WriteString(str(po.Val("text")))
 		}
 	}
-	if sb.Len() > 0 {
-		stream.Append(b.ctx, sb.String())
+	full := sb.String()
+
+	b.mu.Lock()
+	t := b.pending[threadID]
+	if t == nil || t.stream == nil {
+		b.mu.Unlock()
+		return
+	}
+	if id != "" {
+		t.assistantID = id
+	}
+	var add string
+	if len(full) > 0 {
+		if id == "" {
+			id = t.assistantID
+		}
+		if id == "" {
+			add = full
+		} else {
+			if t.countedText == nil {
+				t.countedText = map[string]string{}
+			}
+			counted := t.countedText[id]
+			if len(full) > len(counted) && strings.HasPrefix(full, counted) {
+				add = full[len(counted):]
+				t.countedText[id] = full
+			}
+		}
+	}
+	stream := t.stream
+	b.mu.Unlock()
+
+	if add != "" {
+		stream.Append(b.ctx, add)
 	}
 }
 
@@ -332,6 +387,22 @@ func (b *bridge) handleMessageDelta(threadID string, data *jsonx.Object) {
 		return
 	}
 	mid := str(data.Val("messageId"))
+	deltas, _ := data.Val("deltas").([]any)
+	var sb strings.Builder
+	for _, d := range deltas {
+		do, _ := jsonx.AsObject(d)
+		if do == nil {
+			continue
+		}
+		if txt := extractDeltaText(do); txt != "" {
+			sb.WriteString(txt)
+		}
+	}
+	txt := sb.String()
+	if txt == "" {
+		return
+	}
+
 	b.mu.Lock()
 	t := b.pending[threadID]
 	if t == nil || t.stream == nil {
@@ -342,29 +413,16 @@ func (b *bridge) handleMessageDelta(threadID string, data *jsonx.Object) {
 		b.mu.Unlock()
 		return
 	}
+	if mid != "" {
+		if t.countedText == nil {
+			t.countedText = map[string]string{}
+		}
+		t.countedText[mid] += txt
+	}
 	stream := t.stream
 	b.mu.Unlock()
 
-	deltas, _ := data.Val("deltas").([]any)
-	for _, d := range deltas {
-		do, _ := jsonx.AsObject(d)
-		if do == nil {
-			continue
-		}
-		typ := str(do.Val("type"))
-		if typ == "text-delta" {
-			txt := str(do.Val("textDelta"))
-			if txt == "" {
-				txt = str(do.Val("delta"))
-			}
-			if txt == "" {
-				txt = str(do.Val("text"))
-			}
-			if txt != "" {
-				stream.Append(b.ctx, txt)
-			}
-		}
-	}
+	stream.Append(b.ctx, txt)
 }
 
 func (b *bridge) expireStale() {
@@ -470,6 +528,9 @@ func (b *bridge) complete(threadID, assistantMessageID string) {
 			b.sendFiles(t.target, t.msgID, files)
 			return
 		}
+		if err != nil {
+			b.logf("c2c stream failed (fallback to static): %v", err)
+		}
 		if t.stream.Failed() && t.stream.SentText() != "" {
 			// Stream broke mid-way: send only remaining unsent suffix as static fallback.
 			rem := strings.TrimPrefix(rawAnswer, t.stream.SentText())
@@ -518,7 +579,7 @@ func (b *bridge) replyStatic(target qqbotapi.Target, inboundMsgID, text string, 
 		}
 		var resp *qqbotapi.MessageResponse
 		var err error
-		if b.set.MarkdownSupport {
+		if b.settings().MarkdownSupport {
 			resp, err = b.api.SendMarkdown(ctx, target, ch, qqbotapi.SendOptions{
 				MsgID:         msgID,
 				MsgSeq:        seq,

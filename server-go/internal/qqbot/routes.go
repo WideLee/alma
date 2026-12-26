@@ -177,7 +177,7 @@ func (s *Service) ChatSend(ctx context.Context, req *jsonx.Object) (*jsonx.Objec
 	switch kind := str(req.Val("kind")); kind {
 	case "text", "markdown":
 		text := str(req.Val("text"))
-		md := kind == "markdown" && b.set.MarkdownSupport
+		md := kind == "markdown" && b.settings().MarkdownSupport
 		for _, ch := range qqbotapi.Chunks(text, qqbotapi.DefaultChunkLimit) {
 			var resp *qqbotapi.MessageResponse
 			resp, err = b.api.SendProactive(ctx, target, ch, md)

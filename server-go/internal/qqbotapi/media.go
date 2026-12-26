@@ -340,6 +340,7 @@ func (c *Client) DownloadAttachment(ctx context.Context, rawURL, dir, name strin
 	if err != nil {
 		return "", err
 	}
+	req.Header.Set("User-Agent", c.userAgent())
 	resp, err := c.httpClient().Do(req)
 	if err != nil {
 		return "", err

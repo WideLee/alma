@@ -121,3 +121,57 @@ func TestTokenConcurrentNoStampede(t *testing.T) {
 		t.Fatalf("expected 1 token fetch under concurrency, got %d", calls.Load())
 	}
 }
+
+func TestGatewayCacheRateLimitAndUserAgent(t *testing.T) {
+	var gwCalls atomic.Int32
+	var tokenUA, gwUA string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/app/getAppAccessToken":
+			tokenUA = r.Header.Get("User-Agent")
+			_, _ = w.Write([]byte(`{"access_token":"tok","expires_in":7200}`))
+		case "/gateway":
+			gwUA = r.Header.Get("User-Agent")
+			gwCalls.Add(1)
+			_, _ = w.Write([]byte(`{"url":"wss://gw.example/ws"}`))
+		}
+	}))
+	defer srv.Close()
+
+	var hookURL string
+	c := &Client{
+		AppID:     "1",
+		AppSecret: "s",
+		APIBase:   srv.URL,
+		TokenBase: srv.URL,
+		OnGateway: func(u string) { hookURL = u },
+	}
+	u1, err := c.GetGateway(context.Background())
+	if err != nil || u1 != "wss://gw.example/ws" {
+		t.Fatalf("GetGateway #1: %q err=%v", u1, err)
+	}
+	u2, err := c.GetGateway(context.Background())
+	if err != nil || u2 != u1 {
+		t.Fatalf("GetGateway #2: %q err=%v", u2, err)
+	}
+	if gwCalls.Load() != 1 {
+		t.Fatalf("expected cached /gateway (1 call), got %d", gwCalls.Load())
+	}
+	if hookURL != u1 {
+		t.Fatalf("expected OnGateway hook=%q, got %q", u1, hookURL)
+	}
+	if tokenUA != DefaultUserAgent || gwUA != DefaultUserAgent {
+		t.Fatalf("expected User-Agent %q, got token=%q gw=%q", DefaultUserAgent, tokenUA, gwUA)
+	}
+	c.InvalidateGatewayIf("wss://other/ws")
+	if _, err := c.GetGateway(context.Background()); err != nil || gwCalls.Load() != 1 {
+		t.Fatalf("InvalidateGatewayIf(other) should keep cache, calls=%d err=%v", gwCalls.Load(), err)
+	}
+	c.InvalidateGatewayIf(u1)
+	if _, err := c.GetGateway(context.Background()); err != nil || gwCalls.Load() != 2 {
+		t.Fatalf("InvalidateGatewayIf(match) should refetch, calls=%d err=%v", gwCalls.Load(), err)
+	}
+	if !(&APIError{Status: http.StatusBadRequest, Code: 100017}).IsRateLimit() {
+		t.Fatal("expected code 100017 to be treated as rate limit")
+	}
+}

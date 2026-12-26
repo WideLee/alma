@@ -109,14 +109,15 @@ func SafeSplitMarkdown(pending string) (sendNow, holdBack string) {
 	return "", pending
 }
 
-// StreamSession manages one C2C native incremental markdown stream over
+// StreamSession manages one C2C native incremental stream over
 // POST /v2/users/{openid}/messages using the `stream` field.
 type StreamSession struct {
-	client   *Client
-	openid   string
-	msgID    string
-	msgSeq   uint32
-	throttle time.Duration
+	client    *Client
+	openid    string
+	msgID     string
+	msgSeq    uint32
+	throttle  time.Duration
+	PlainText bool // true: msg_type=0 plain text instead of msg_type=2 markdown
 
 	mu       sync.Mutex
 	streamID string
@@ -168,7 +169,9 @@ func (s *StreamSession) Append(ctx context.Context, delta string) {
 			s.mu.Lock()
 			s.timer = nil
 			s.mu.Unlock()
-			_ = s.Flush(ctx)
+			if err := s.Flush(ctx); err != nil {
+				s.client.logf("qqbotapi: stream flush failed: %v", err)
+			}
 		})
 	}
 	s.mu.Unlock()
@@ -185,7 +188,12 @@ func (s *StreamSession) Flush(ctx context.Context) error {
 		return nil
 	}
 	raw := s.buf.String()
-	sendNow, holdBack := SafeSplitMarkdown(raw)
+	var sendNow, holdBack string
+	if s.PlainText {
+		sendNow, holdBack = raw, ""
+	} else {
+		sendNow, holdBack = SafeSplitMarkdown(raw)
+	}
 	if sendNow == "" {
 		s.mu.Unlock()
 		return nil
@@ -303,15 +311,29 @@ func (s *StreamSession) sendChunk(ctx context.Context, chunk string, state int32
 	id := s.streamID
 	s.mu.Unlock()
 
-	body := map[string]any{
-		"msg_type": MsgTypeMarkdown,
-		"markdown": map[string]string{"content": chunk},
-		"msg_seq":  s.msgSeq,
-		"stream": StreamField{
-			State: state,
-			ID:    id,
-			Index: idx,
-		},
+	var body map[string]any
+	if s.PlainText {
+		body = map[string]any{
+			"msg_type": MsgTypeText,
+			"content":  chunk,
+			"msg_seq":  s.msgSeq,
+			"stream": StreamField{
+				State: state,
+				ID:    id,
+				Index: idx,
+			},
+		}
+	} else {
+		body = map[string]any{
+			"msg_type": MsgTypeMarkdown,
+			"markdown": map[string]string{"content": chunk},
+			"msg_seq":  s.msgSeq,
+			"stream": StreamField{
+				State: state,
+				ID:    id,
+				Index: idx,
+			},
+		}
 	}
 	if s.msgID != "" {
 		body["msg_id"] = s.msgID

@@ -314,18 +314,19 @@ func (b *bridge) sendQuestionStep(target qqbotapi.Target, msgID string, pq *pend
 }
 
 func (b *bridge) allowedInteraction(ev *qqbotapi.InteractionEvent) bool {
-	if !b.set.AllowlistOnly {
+	set := b.settings()
+	if !set.AllowlistOnly {
 		return true
 	}
 	target := ev.Target()
 	if target.Scope == qqbotapi.ScopeGroup {
 		gid := target.ID
 		prefixed := qqbotapi.FormatChatID(qqbotapi.ScopeGroup, gid)
-		return slices.Contains(b.set.AllowedChatIDs, gid) || slices.Contains(b.set.AllowedChatIDs, prefixed)
+		return slices.Contains(set.AllowedChatIDs, gid) || slices.Contains(set.AllowedChatIDs, prefixed)
 	}
 	uid := target.ID
 	prefixed := qqbotapi.FormatChatID(qqbotapi.ScopeC2C, uid)
-	return slices.Contains(b.set.AllowedUserIDs, uid) || slices.Contains(b.set.AllowedUserIDs, prefixed)
+	return slices.Contains(set.AllowedUserIDs, uid) || slices.Contains(set.AllowedUserIDs, prefixed)
 }
 
 func (b *bridge) ackInteraction(id string, code int) {

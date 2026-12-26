@@ -293,8 +293,10 @@ func TestBridgeC2CStreamVoiceGroupAndCommands(t *testing.T) {
 		t.Fatalf("expected c2c:u1 in ephemeralContext")
 	}
 
-	// 4. Test incremental stream: message_added + message_delta + generation_completed with local .mp3 voice file.
-	finalText := "好的！\n" + voicePath
+	// 4. Test real Alma incremental stream:
+	//    - message_added puts storage row ID in data.id (not data.message.id)
+	//    - deltas arrive as text_append & part_add (and repeated message_added must not duplicate opening text)
+	finalText := "好的！第一段和第二段\n" + voicePath
 	assistantJSON, _ := json.Marshal(map[string]any{
 		"role":  "assistant",
 		"parts": []map[string]any{{"type": "text", "text": finalText}},
@@ -311,8 +313,18 @@ func TestBridgeC2CStreamVoiceGroupAndCommands(t *testing.T) {
 	sendWS(map[string]any{
 		"type": "message_added",
 		"data": map[string]any{
+			"id":       "asst-1",
 			"threadId": tid,
-			"message":  map[string]any{"id": "asst-1", "role": "assistant", "parts": []map[string]any{{"type": "text", "text": "好的！"}}},
+			"message":  map[string]any{"id": "ui-1", "role": "assistant", "parts": []map[string]any{{"type": "text", "text": "好的！"}}},
+		},
+	})
+	// Duplicate re-announcement must be ignored by countedText prefix dedup.
+	sendWS(map[string]any{
+		"type": "message_added",
+		"data": map[string]any{
+			"id":       "asst-1",
+			"threadId": tid,
+			"message":  map[string]any{"id": "ui-1", "role": "assistant", "parts": []map[string]any{{"type": "text", "text": "好的！"}}},
 		},
 	})
 	sendWS(map[string]any{
@@ -320,7 +332,11 @@ func TestBridgeC2CStreamVoiceGroupAndCommands(t *testing.T) {
 		"data": map[string]any{
 			"threadId":  tid,
 			"messageId": "asst-1",
-			"deltas":    []map[string]any{{"type": "text-delta", "textDelta": "\n" + voicePath}},
+			"deltas": []map[string]any{
+				{"type": "text_append", "partType": "text", "text": "第一段"},
+				{"type": "part_add", "part": map[string]any{"type": "text", "text": "和第二段"}},
+				{"type": "text-delta", "textDelta": "\n" + voicePath},
+			},
 		},
 	})
 	sendWS(map[string]any{
@@ -353,6 +369,19 @@ func TestBridgeC2CStreamVoiceGroupAndCommands(t *testing.T) {
 	mu.Unlock()
 	if !sawStreamEnd {
 		t.Fatalf("expected C2C incremental stream state=10 completion, got %+v", sentMsgs)
+	}
+	var streamed strings.Builder
+	for _, m := range sentMsgs {
+		if _, ok := m["stream"]; ok {
+			if md, ok := m["markdown"].(map[string]any); ok {
+				if c, ok := md["content"].(string); ok {
+					streamed.WriteString(c)
+				}
+			}
+		}
+	}
+	if got := streamed.String(); got != finalText {
+		t.Fatalf("expected exact streamed text %q without duplication, got %q", finalText, got)
 	}
 	if !sawVoiceUpload {
 		t.Fatalf("expected outbound .mp3 uploaded as MediaVoice (3), got %+v", uploadedFiles)
@@ -617,5 +646,68 @@ func TestInteractiveApprovalsAndQuestions(t *testing.T) {
 	time.Sleep(30 * time.Millisecond)
 	if b.tryConsumePendingQuestion(chatID, "U1", target, "m-after", "normal message") {
 		t.Fatal("stale pendingQ must not swallow message after resolved event")
+	}
+}
+
+func TestSettingsHotUpdateAndGatewayCache(t *testing.T) {
+	var mu sync.Mutex
+	var gwCalls int
+	var lastUA string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		lastUA = r.Header.Get("User-Agent")
+		mu.Unlock()
+		switch r.URL.Path {
+		case "/app/getAppAccessToken":
+			_, _ = w.Write([]byte(`{"access_token":"tok","expires_in":7200}`))
+		case "/gateway":
+			mu.Lock()
+			gwCalls++
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"url":"wss://gw.example/ws"}`))
+		}
+	}))
+	defer srv.Close()
+
+	prev := jsonx.NewObject()
+	prev.Set("qqbot", obj("enabled", true, "appId", "123", "clientSecret", "sec", "streaming", true, "markdownSupport", true, "interactiveApproval", true, "defaultModel", "m1"))
+	svc := New(Config{
+		Settings:  func(context.Context) (*jsonx.Object, error) { return prev, nil },
+		APIBase:   srv.URL,
+		TokenBase: srv.URL,
+		UserAgent: "Alma/0.4.3085 QQBot/1.0",
+	})
+	defer svc.Close()
+
+	// First Test() fetches and caches /gateway; second Test() reuses cache.
+	if err := svc.Test(context.Background(), "123", "sec"); err != nil {
+		t.Fatalf("Test #1 failed: %v", err)
+	}
+	if err := svc.Test(context.Background(), "123", "sec"); err != nil {
+		t.Fatalf("Test #2 failed: %v", err)
+	}
+	mu.Lock()
+	if gwCalls != 1 || lastUA != "Alma/0.4.3085 QQBot/1.0" {
+		mu.Unlock()
+		t.Fatalf("expected gwCalls=1 and custom UA, got gwCalls=%d ua=%q", gwCalls, lastUA)
+	}
+	mu.Unlock()
+
+	// Hot-updating non-connection settings keeps the exact same bridge pointer (no reconnect).
+	b0 := newBridge(svc, ReadSettings(prev))
+	svc.mu.Lock()
+	svc.b = b0
+	svc.mu.Unlock()
+
+	next := jsonx.NewObject()
+	next.Set("qqbot", obj("enabled", true, "appId", "123", "clientSecret", "sec", "streaming", false, "markdownSupport", false, "interactiveApproval", true, "defaultModel", "m2", "allowedUserIds", []any{"u9"}))
+	svc.SettingsWritten(prev, next)
+
+	if svc.runningBridge() != b0 {
+		t.Fatal("expected non-connection settings change to hot-update without restarting bridge")
+	}
+	cur := b0.settings()
+	if cur.Streaming || cur.MarkdownSupport || cur.DefaultModel != "m2" || len(cur.AllowedUserIDs) != 1 || cur.AllowedUserIDs[0] != "u9" {
+		t.Fatalf("unexpected hot-updated settings: %+v", cur)
 	}
 }
