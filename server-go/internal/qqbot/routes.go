@@ -204,6 +204,7 @@ func (s *Service) ChatSend(ctx context.Context, req *jsonx.Object) (*jsonx.Objec
 		if resp != nil {
 			lastID = resp.ID
 			if err == nil {
+				b.markFileSent(chatID, fp)
 				b.logf("sent file: target=%s file=%s ref_idx=%s", target.ChatID(), filepath.Base(fp), resp.ExtInfo.RefIdx)
 				if resp.ExtInfo.RefIdx != "" {
 					if qqbotapi.DetectMediaType(fp) == qqbotapi.MediaImage {

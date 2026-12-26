@@ -3,7 +3,6 @@ package qqbot
 import (
 	"context"
 	"errors"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -36,140 +35,32 @@ type turn struct {
 	toolActive   bool
 	assistantID  string
 	botBadge     string
-	countedText  map[string]string
-	stream        *qqbotapi.StreamSession
-	streamOpened  bool
-	streamPending string
-	streamSentAny bool
-	stopWatch     chan struct{}
-	watchOnce     sync.Once
+	countedText map[string]string
+	sentFiles   map[string]bool
+	stream      *qqbotapi.StreamSession
+	stopWatch   chan struct{}
+	watchOnce   sync.Once
 }
 
-var pathStartRe = lazyre.New(`(?:^|[\s(` + "`" + `"'])(?:/|[a-zA-Z](?::[\\/]?|$))`)
-
-func looksLikePathPrefix(s string) bool {
-	if strings.HasSuffix(s, "`") {
-		return true
+func (b *bridge) markFileSent(chatID, filePath string) {
+	if chatID == "" || filePath == "" {
+		return
 	}
-	return pathStartRe.MatchString(s)
-}
-
-func stripFilesPreserveEdges(s string) string {
-	lines := strings.Split(s, "\n")
-	kept := make([]string, 0, len(lines))
-	inFence := false
-	modified := false
-	for _, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
-			inFence = !inFence
-			kept = append(kept, line)
-			continue
-		}
-		if inFence {
-			kept = append(kept, line)
-			continue
-		}
-		_, files := SplitFiles(line)
-		if len(files) == 0 {
-			kept = append(kept, line)
-			continue
-		}
-		orig := line
-		for _, p := range files {
-			// Skip markdown link/image targets like ![alt](/path/to/img.png).
-			if strings.Contains(line, "]("+p+")") {
-				continue
+	abs, err := filepath.Abs(filePath)
+	if err != nil {
+		abs = filepath.Clean(filePath)
+	}
+	b.mu.Lock()
+	for _, t := range b.pending {
+		if t.chatID == chatID {
+			if t.sentFiles == nil {
+				t.sentFiles = map[string]bool{}
 			}
-			line = strings.ReplaceAll(line, "`"+p+"`", "")
-			line = strings.ReplaceAll(line, p, "")
+			t.sentFiles[abs] = true
+			t.sentFiles[filepath.Clean(filePath)] = true
 		}
-		if line != orig {
-			modified = true
-			line = strings.TrimRight(line, " \t\r")
-			if strings.TrimSpace(line) == "" {
-				continue
-			}
-		}
-		kept = append(kept, line)
 	}
-	res := strings.Join(kept, "\n")
-	if modified {
-		res = strings.TrimRight(res, "\r\n")
-	}
-	if strings.TrimSpace(res) == "" {
-		return ""
-	}
-	return res
-}
-
-func (t *turn) feedStreamLocked(delta string) string {
-	if delta == "" {
-		return ""
-	}
-	t.streamPending += delta
-	if strings.TrimSpace(t.streamPending) == "" {
-		return ""
-	}
-	if idx := strings.LastIndexByte(t.streamPending, '\n'); idx >= 0 {
-		completeLines := t.streamPending[:idx+1]
-		tail := t.streamPending[idx+1:]
-		head := strings.TrimRight(completeLines, "\r\n")
-		trailingNL := completeLines[len(head):]
-		out := stripFilesPreserveEdges(head)
-		if tail == "" {
-			if out != "" {
-				t.streamSentAny = true
-				t.streamPending = trailingNL
-				return out
-			}
-			if t.streamSentAny {
-				t.streamPending = trailingNL
-			} else {
-				t.streamPending = ""
-			}
-			return ""
-		}
-		if !looksLikePathPrefix(tail) {
-			t.streamPending = ""
-			if out != "" {
-				t.streamSentAny = true
-				return out + trailingNL + tail
-			}
-			if t.streamSentAny {
-				return trailingNL + tail
-			}
-			t.streamSentAny = true
-			return tail
-		}
-		if out != "" {
-			t.streamSentAny = true
-			t.streamPending = trailingNL + tail
-			return out
-		}
-		if t.streamSentAny {
-			t.streamPending = trailingNL + tail
-		} else {
-			t.streamPending = tail
-		}
-		return ""
-	}
-	if looksLikePathPrefix(t.streamPending) {
-		return ""
-	}
-	out := t.streamPending
-	t.streamPending = ""
-	t.streamSentAny = true
-	return out
-}
-
-func (t *turn) drainStreamLocked() string {
-	rem := t.streamPending
-	t.streamPending = ""
-	if strings.TrimSpace(rem) == "" {
-		return ""
-	}
-	return stripFilesPreserveEdges(rem)
+	b.mu.Unlock()
 }
 
 func (t *turn) stopWatchdog() {
@@ -375,8 +266,9 @@ func Ephemeral(chatID string, group bool) string {
 	}
 	return e + ". QQ is just the communication channel; you live on the user's computer with full access to it." +
 		" Your text reply is sent back to this chat automatically as Markdown — do not send it yourself." +
-		" Any absolute path of an existing image, document, video or audio (.mp3/.wav/.silk) in your reply is uploaded and sent as an attachment automatically." +
-		" To send a proactive message or file later, use `alma send text --platform qqbot --chat " + chatID + " \"<text>\"` or `alma send photo|file --chat " + chatID + " <path>`." +
+		" CRITICAL — FILE DELIVERY RULE: NEVER paste raw local file paths in your text reply — text is delivered verbatim and paths in text will NOT be auto-sent." +
+		" To send ANY image, file, video, or voice (.mp3/.wav/.silk) to this QQ chat, use the Bash tool to run `alma send photo|file|video|voice --chat " + chatID + " <path>` or `alma qqbot send-photo|send-file " + chatID + " <path>`." +
+		" To send a proactive message later, use `alma send text --platform qqbot --chat " + chatID + " \"<text>\"`." +
 		" Keep replies concise and clear. ALWAYS reply in the language the user writes in.]"
 }
 
@@ -638,9 +530,7 @@ func (b *bridge) handleMessageAdded(threadID string, data *jsonx.Object) {
 		}
 	}
 	if add != "" {
-		if sendOut := t.feedStreamLocked(add); sendOut != "" {
-			t.stream.Append(b.ctx, sendOut)
-		}
+		t.stream.Append(b.ctx, add)
 	}
 	b.mu.Unlock()
 }
@@ -692,9 +582,7 @@ func (b *bridge) handleMessageDelta(threadID string, data *jsonx.Object) {
 		}
 		t.countedText[mid] += txt
 	}
-	if sendOut := t.feedStreamLocked(txt); sendOut != "" {
-		t.stream.Append(b.ctx, sendOut)
-	}
+	t.stream.Append(b.ctx, txt)
 	b.mu.Unlock()
 }
 
@@ -809,32 +697,23 @@ func (b *bridge) complete(threadID, assistantMessageID string) {
 		return
 	}
 
-	text, files := SplitFiles(rawAnswer)
+	text := rawAnswer
 	if cut := cut16(text, maxReplyChars); cut != text {
 		text = cut + "\n…"
 	}
 
-	// Collect any additional files produced by tool calls (matches feishubridge).
-	already := map[string]bool{}
-	for _, f := range files {
-		already[f] = true
+	// Collect any files produced by tool calls (skipping files already delivered via alma send / qqbot CLI).
+	b.mu.Lock()
+	already := make(map[string]bool, len(t.sentFiles))
+	for k, v := range t.sentFiles {
+		already[k] = v
 	}
+	b.mu.Unlock()
 	tctx, tcancel := b.opCtx()
-	extraFiles, _ := chanops.ToolResultFilesFor(tctx, db, threadID, answerID, already)
+	files, _ := chanops.ToolResultFilesFor(tctx, db, threadID, answerID, already)
 	tcancel()
-	for _, ef := range extraFiles {
-		if !already[ef] {
-			already[ef] = true
-			files = append(files, ef)
-		}
-	}
 
 	if t.stream != nil {
-		b.mu.Lock()
-		if tail := t.drainStreamLocked(); tail != "" {
-			t.stream.Append(b.ctx, tail)
-		}
-		b.mu.Unlock()
 		fctx, cancel := context.WithTimeout(b.ctx, 30*time.Second)
 		err := t.stream.Finish(fctx, nil)
 		cancel()
@@ -842,7 +721,7 @@ func (b *bridge) complete(threadID, assistantMessageID string) {
 			b.rememberRef(ref, "Alma", text, nil, nil)
 		}
 		if err == nil && (t.stream.Opened() || t.stream.SentText() != "") {
-			// Stream succeeded — log, upload extracted + tool-result files, done.
+			// Stream succeeded — log, upload tool-result files, done.
 			if text != "" {
 				chanops.ChatLog(Platform, safeName(t.chatID), "[Alma]", text, true, "[Alma]", b.s.cfg.Now(), "")
 			}
@@ -853,17 +732,12 @@ func (b *bridge) complete(threadID, assistantMessageID string) {
 			b.logf("c2c stream failed (fallback to static): %v", err)
 		}
 		if t.stream.Failed() && t.stream.SentText() != "" {
-			// Stream broke mid-way: only send the remaining unsent suffix when it matches cleanly.
+			// Stream broke mid-way: send only the remaining unsent suffix when it matches cleanly.
 			sent := t.stream.SentText()
-			strippedFull := stripFilesPreserveEdges(rawAnswer)
-			rem := ""
-			if strings.HasPrefix(strippedFull, sent) {
-				rem = strings.TrimSpace(strings.TrimPrefix(strippedFull, sent))
-			} else if strings.HasPrefix(text, sent) {
-				rem = strings.TrimSpace(strings.TrimPrefix(text, sent))
-			}
-			if rem != "" {
-				b.replyStatic(t.target, t.msgID, rem, nil)
+			if strings.HasPrefix(text, sent) {
+				if rem := strings.TrimSpace(strings.TrimPrefix(text, sent)); rem != "" {
+					b.replyStatic(t.target, t.msgID, rem, nil)
+				}
 			}
 			if text != "" {
 				chanops.ChatLog(Platform, safeName(t.chatID), "[Alma]", text, true, "[Alma]", b.s.cfg.Now(), "")
@@ -949,7 +823,16 @@ func (b *bridge) replyStatic(target qqbotapi.Target, inboundMsgID, text string, 
 }
 
 func (b *bridge) sendFiles(target qqbotapi.Target, inboundMsgID string, files []string) {
+	seen := make(map[string]bool, len(files))
 	for _, f := range files {
+		key := f
+		if abs, err := filepath.Abs(f); err == nil {
+			key = abs
+		}
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
 		msgID, seq := b.limiter.Next(inboundMsgID)
 		ctx, cancel := context.WithTimeout(b.ctx, 5*time.Minute)
 		resp, err := b.api.SendLocalFile(ctx, target, f, "", qqbotapi.SendOptions{MsgID: msgID, MsgSeq: seq})
@@ -1005,31 +888,4 @@ func AnswerText(parts []any) string {
 		return text + "\n" + completion
 	}
 	return text
-}
-
-var filePathRe = lazyre.New("(?i)(?:^|[\\s(（`\"'])((?:/|[a-z]:[\\\\/])[^\\s`\"'<>()（）\\[\\]{}]+\\.(?:jpe?g|png|gif|webp|bmp|pdf|zip|csv|xlsx?|docx?|pptx?|txt|md|mp3|mp4|wav|ogg|m4a|silk|slk))")
-
-// SplitFiles extracts existing regular local file paths mentioned in an answer.
-func SplitFiles(text string) (string, []string) {
-	var files []string
-	seen := map[string]bool{}
-	for _, m := range filePathRe.FindAllStringSubmatchIndex(text, -1) {
-		p := text[m[2]:m[3]]
-		if seen[p] {
-			continue
-		}
-		if st, err := os.Stat(p); err != nil || !st.Mode().IsRegular() {
-			continue
-		}
-		seen[p] = true
-		files = append(files, p)
-	}
-	if len(files) == 0 {
-		return text, nil
-	}
-	for _, p := range files {
-		text = strings.ReplaceAll(text, "`"+p+"`", "")
-		text = strings.ReplaceAll(text, p, "")
-	}
-	return strings.TrimSpace(text), files
 }

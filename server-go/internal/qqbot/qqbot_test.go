@@ -289,17 +289,22 @@ func TestBridgeC2CStreamVoiceGroupAndCommands(t *testing.T) {
 	if !strings.Contains(jsonx.MarshalString(um), "[语音]: 帮我生成语音") {
 		t.Fatalf("expected asr_refer_text in userMessage: %s", jsonx.MarshalString(um))
 	}
-	if !strings.Contains(str(gen.Val("ephemeralContext")), "c2c:u1") {
-		t.Fatalf("expected c2c:u1 in ephemeralContext")
+	eph := str(gen.Val("ephemeralContext"))
+	if !strings.Contains(eph, "c2c:u1") || !strings.Contains(eph, "alma send photo|file|video|voice --chat c2c:u1") || !strings.Contains(eph, "NEVER paste raw local file paths") {
+		t.Fatalf("unexpected ephemeralContext: %s", eph)
 	}
 
 	// 4. Test real Alma incremental stream:
 	//    - message_added puts storage row ID in data.id (not data.message.id)
 	//    - deltas arrive as text_append & part_add (and repeated message_added must not duplicate opening text)
-	finalText := "好的！第一段和第二段\n" + voicePath
+	//    - tool-result file (voicePath) is uploaded automatically via chanops.ToolResultFilesFor
+	finalText := "好的！第一段和第二段"
 	assistantJSON, _ := json.Marshal(map[string]any{
-		"role":  "assistant",
-		"parts": []map[string]any{{"type": "text", "text": finalText}},
+		"role": "assistant",
+		"parts": []map[string]any{
+			{"type": "text", "text": finalText},
+			{"type": "tool-Bash", "state": "output-available", "result": "saved to " + voicePath + " and copied " + voicePath},
+		},
 	})
 	_, _ = db.Exec(`INSERT INTO chat_messages (id, thread_id, message, timestamp, created_at, updated_at) VALUES ('asst-1', ?, ?, ?, ?, ?)`, tid, string(assistantJSON), now, now, now)
 
@@ -335,7 +340,6 @@ func TestBridgeC2CStreamVoiceGroupAndCommands(t *testing.T) {
 			"deltas": []map[string]any{
 				{"type": "text_append", "partType": "text", "text": "第一段"},
 				{"type": "part_add", "part": map[string]any{"type": "text", "text": "和第二段"}},
-				{"type": "text-delta", "textDelta": "\n" + voicePath},
 			},
 		},
 	})
@@ -385,6 +389,9 @@ func TestBridgeC2CStreamVoiceGroupAndCommands(t *testing.T) {
 	}
 	if !sawVoiceUpload {
 		t.Fatalf("expected outbound .mp3 uploaded as MediaVoice (3), got %+v", uploadedFiles)
+	}
+	if len(uploadedFiles) != 1 {
+		t.Fatalf("expected repeated tool-result file deduped to 1 upload, got %d: %+v", len(uploadedFiles), uploadedFiles)
 	}
 
 	// 5. Slash command /continue attaches to desktop thread.
@@ -1457,97 +1464,5 @@ func TestQuoteImageAndPersistence(t *testing.T) {
 	}
 	if !strings.Contains(dbg, "ref_msg_idx=REF1") || !strings.Contains(dbg, `"content_len":19`) {
 		t.Fatalf("quoteDebugJSON missing expected safe summary: %s", dbg)
-	}
-}
-
-func TestStreamFilePathStripping(t *testing.T) {
-	dir := t.TempDir()
-	imgPath := filepath.Join(dir, "img.png")
-	if err := os.WriteFile(imgPath, []byte("png"), 0o600); err != nil {
-		t.Fatalf("write img: %v", err)
-	}
-
-	cases := []struct {
-		name   string
-		chunks []string
-		want   string
-	}{
-		{
-			name:   "trailing_path_with_blank_lines",
-			chunks: []string{"给你～ 接住 😄", "\n\n", imgPath},
-			want:   "给你～ 接住 😄",
-		},
-		{
-			name:   "trailing_backticked_path_split_across_deltas",
-			chunks: []string{"给你～\n`", imgPath[:len(imgPath)/2], imgPath[len(imgPath)/2:], "`"},
-			want:   "给你～",
-		},
-		{
-			name:   "path_only_reply",
-			chunks: []string{imgPath},
-			want:   "",
-		},
-		{
-			name:   "non_file_url_path_preserved",
-			chunks: []string{"接口 /api/health 返回 200\n", "下一行"},
-			want:   "接口 /api/health 返回 200\n下一行",
-		},
-		{
-			name:   "middle_path_single_chunk",
-			chunks: []string{"第一句\n" + imgPath + "\n第二句"},
-			want:   "第一句\n第二句",
-		},
-		{
-			name:   "middle_path_split_chunks",
-			chunks: []string{"第一句\n", imgPath + "\n", "第二句"},
-			want:   "第一句\n第二句",
-		},
-		{
-			name:   "blank_lines_around_path_single_chunk",
-			chunks: []string{"第一句\n\n" + imgPath + "\n\n第二句"},
-			want:   "第一句\n\n第二句",
-		},
-		{
-			name:   "trailing_path_after_blank_line_single_chunk",
-			chunks: []string{"第一句\n\n" + imgPath},
-			want:   "第一句",
-		},
-		{
-			name:   "fenced_code_block_preserved",
-			chunks: []string{"```bash\n" + imgPath + "\n```"},
-			want:   "```bash\n" + imgPath + "\n```",
-		},
-		{
-			name:   "markdown_image_link_preserved",
-			chunks: []string{"![alt](" + imgPath + ")"},
-			want:   "![alt](" + imgPath + ")",
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			tr := &turn{}
-			var out strings.Builder
-			for _, c := range tc.chunks {
-				out.WriteString(tr.feedStreamLocked(c))
-			}
-			out.WriteString(tr.drainStreamLocked())
-			if got := out.String(); got != tc.want {
-				t.Fatalf("got %q, want %q", got, tc.want)
-			}
-		})
-	}
-
-	// Ordinary slashes (URLs, dates, ratios) must NOT stall streaming.
-	for _, s := range []string{"https://example.com/a/b", "2026/12/26", "CI/CD", "A/B"} {
-		if looksLikePathPrefix(s) {
-			t.Fatalf("looksLikePathPrefix(%q) = true, want false", s)
-		}
-	}
-	// Windows path prefixes must be held back.
-	for _, s := range []string{"见 C", "见 C:", `见 C:\Users\a.png`, imgPath} {
-		if !looksLikePathPrefix(s) {
-			t.Fatalf("looksLikePathPrefix(%q) = false, want true", s)
-		}
 	}
 }
