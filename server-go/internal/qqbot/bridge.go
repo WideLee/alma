@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -25,9 +26,18 @@ import (
 	"github.com/yetone/alma/server-go/internal/speechcfg"
 )
 
+const refCacheMax = 2000
+
 type refEntry struct {
-	sender string
-	text   string
+	Sender string   `json:"sender,omitempty"`
+	Text   string   `json:"text,omitempty"`
+	Images []string `json:"images,omitempty"`
+	Files  []string `json:"files,omitempty"`
+}
+
+type refCacheFile struct {
+	Order   []string            `json:"order"`
+	Entries map[string]refEntry `json:"entries"`
 }
 
 type pendingQuestion struct {
@@ -75,27 +85,28 @@ type bridge struct {
 	skipped        map[string]int              // chatID -> skipped group message count
 	unsubs         []func()
 
-	wsMu   sync.Mutex
-	wsOpen bool
-	wsOut  chan []byte
+	refSaveMu sync.Mutex
+	wsMu      sync.Mutex
+	wsOpen    bool
+	wsOut     chan []byte
 }
 
 func newBridge(s *Service, set Settings) *bridge {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &bridge{
-		s:         s,
-		set:       set,
-		api:       s.newAPI(set.AppID, set.ClientSecret),
-		limiter:   qqbotapi.NewReplyLimiter(4, 55*time.Minute, 10000),
-		ctx:       ctx,
-		cancel:    cancel,
-		inbox:     make(chan *qqbotapi.MessageEvent, 64),
-		clicks:    make(chan *qqbotapi.InteractionEvent, 64),
-		pending:   map[string]*turn{},
-		delivered: map[string]string{},
-		lastMsg:   map[string]string{},
-		seen:      map[string]bool{},
-		refs:      map[string]refEntry{},
+	b := &bridge{
+		s:              s,
+		set:            set,
+		api:            s.newAPI(set.AppID, set.ClientSecret),
+		limiter:        qqbotapi.NewReplyLimiter(4, 55*time.Minute, 10000),
+		ctx:            ctx,
+		cancel:         cancel,
+		inbox:          make(chan *qqbotapi.MessageEvent, 64),
+		clicks:         make(chan *qqbotapi.InteractionEvent, 64),
+		pending:        map[string]*turn{},
+		delivered:      map[string]string{},
+		lastMsg:        map[string]string{},
+		seen:           map[string]bool{},
+		refs:           map[string]refEntry{},
 		pendingQ:       map[string]*pendingQuestion{},
 		pendingA:       map[string]pendingApproval{},
 		groupHist:      map[string][]*jsonx.Object{},
@@ -103,6 +114,8 @@ func newBridge(s *Service, set Settings) *bridge {
 		skipped:        map[string]int{},
 		wsOut:          make(chan []byte, 64),
 	}
+	b.loadRefs()
+	return b
 }
 
 func (b *bridge) settings() Settings {
@@ -270,20 +283,133 @@ func (b *bridge) firstSeen(id string) bool {
 	return true
 }
 
-func (b *bridge) rememberRef(idx, sender, text string) {
-	if idx == "" || strings.TrimSpace(text) == "" {
+func (b *bridge) refCachePath() string {
+	if b.s.cfg.DataDir == "" {
+		return ""
+	}
+	return filepath.Join(b.s.cfg.DataDir, "qqbot-refs.json")
+}
+
+func (b *bridge) loadRefs() {
+	p := b.refCachePath()
+	if p == "" {
+		return
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			b.logf("load refs failed: %v", err)
+		}
+		return
+	}
+	var file refCacheFile
+	if err := json.Unmarshal(raw, &file); err != nil {
+		b.logf("parse refs failed: %v", err)
+		return
+	}
+	if len(file.Entries) == 0 {
 		return
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	for _, k := range file.Order {
+		e, ok := file.Entries[k]
+		if !ok || k == "" {
+			continue
+		}
+		if _, exists := b.refs[k]; exists {
+			continue
+		}
+		b.refs[k] = e
+		b.refOrder = append(b.refOrder, k)
+	}
+	if len(b.refOrder) > refCacheMax {
+		drop := len(b.refOrder) - refCacheMax
+		for _, k := range b.refOrder[:drop] {
+			delete(b.refs, k)
+		}
+		b.refOrder = slices.Clone(b.refOrder[drop:])
+	}
+}
+
+func (b *bridge) saveRefs() {
+	p := b.refCachePath()
+	if p == "" {
+		return
+	}
+	b.refSaveMu.Lock()
+	defer b.refSaveMu.Unlock()
+
+	b.mu.Lock()
+	snap := refCacheFile{
+		Order:   slices.Clone(b.refOrder),
+		Entries: make(map[string]refEntry, len(b.refs)),
+	}
+	for k, v := range b.refs {
+		snap.Entries[k] = refEntry{
+			Sender: v.Sender,
+			Text:   v.Text,
+			Images: slices.Clone(v.Images),
+			Files:  slices.Clone(v.Files),
+		}
+	}
+	b.mu.Unlock()
+
+	data, err := json.Marshal(snap)
+	if err != nil {
+		b.logf("marshal refs failed: %v", err)
+		return
+	}
+	dir := filepath.Dir(p)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		b.logf("mkdir refs dir failed: %v", err)
+		return
+	}
+	tmp, err := os.CreateTemp(dir, ".qqbot-refs-*.tmp")
+	if err != nil {
+		b.logf("create temp refs file failed: %v", err)
+		return
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		b.logf("write temp refs file failed: %v", err)
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		b.logf("close temp refs file failed: %v", err)
+		return
+	}
+	if err := os.Rename(tmpName, p); err != nil {
+		_ = os.Remove(tmpName)
+		b.logf("rename refs file failed: %v", err)
+	}
+}
+
+func (b *bridge) rememberRef(idx, sender, text string, images, files []string) {
+	trimmed := strings.TrimSpace(text)
+	if idx == "" || (trimmed == "" && len(images) == 0 && len(files) == 0) {
+		return
+	}
+	entry := refEntry{
+		Sender: sender,
+		Text:   cut16(trimmed, 600),
+		Images: slices.Clone(images),
+		Files:  slices.Clone(files),
+	}
+	b.mu.Lock()
 	if _, exists := b.refs[idx]; !exists {
-		if len(b.refOrder) >= 500 {
+		if len(b.refOrder) >= refCacheMax {
 			delete(b.refs, b.refOrder[0])
 			b.refOrder = b.refOrder[1:]
 		}
 		b.refOrder = append(b.refOrder, idx)
 	}
-	b.refs[idx] = refEntry{sender: sender, text: cut16(strings.TrimSpace(text), 300)}
+	b.refs[idx] = entry
+	b.mu.Unlock()
+	b.saveRefs()
 }
 
 func (b *bridge) lookupRef(idx string) (refEntry, bool) {
@@ -293,7 +419,12 @@ func (b *bridge) lookupRef(idx string) (refEntry, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	e, ok := b.refs[idx]
-	return e, ok
+	if !ok {
+		return refEntry{}, false
+	}
+	e.Images = slices.Clone(e.Images)
+	e.Files = slices.Clone(e.Files)
+	return e, true
 }
 
 func (b *bridge) allowed(ev *qqbotapi.MessageEvent) bool {
@@ -389,6 +520,12 @@ func (b *bridge) handleMessage(ev *qqbotapi.MessageEvent) error {
 	b.mu.Unlock()
 
 	text := ev.CleanContent()
+	refIdx := ev.RefMsgIdx()
+	b.logf("inbound: event=%s id=%s chat=%s msg_type=%d text_len=%d atts=%d msg_idx=%s ref_idx=%s elements=%d",
+		ev.EventType, ev.ID, chatID, ev.MessageType, len(text), len(ev.Attachments), ev.MsgIdx(), refIdx, len(ev.MsgElements))
+	if refIdx != "" || ev.MessageType == 103 || len(ev.MsgElements) > 0 || ev.MessageReference != nil {
+		b.logf("inbound quote raw: %s", quoteDebugJSON(ev))
+	}
 
 	// Append inbound message to shared Alma channel chat log.
 	if text != "" {
@@ -397,11 +534,6 @@ func (b *bridge) handleMessage(ev *qqbotapi.MessageEvent) error {
 			from = ev.SenderID()
 		}
 		chanops.ChatLog(Platform, safeName(chatID), from, text, false, "[Alma]", b.s.cfg.Now(), ev.ID)
-	}
-
-	// Cache inbound message index for future quotes.
-	if idx := ev.MsgIdx(); idx != "" && text != "" {
-		b.rememberRef(idx, ev.Author.Username, text)
 	}
 
 	// Check AskUserQuestion first so numbered replies (1/2/3) answer an active
@@ -422,13 +554,77 @@ func (b *bridge) handleMessage(ev *qqbotapi.MessageEvent) error {
 		}
 	}
 
+	origText := text
 	// Extract inbound attachments (voice via asr_refer_text, images as base64 data URLs, files on disk).
-	var images []string
-	var notes []string
-	for i, att := range ev.Attachments {
+	images, files, voiceNotes, extraNotes := b.extractAttachments(safeName(ev.ID), ev.Attachments)
+
+	// Cache inbound message index (text + voice transcript + local image/file paths) for future quotes.
+	refText := origText
+	if len(voiceNotes) > 0 {
+		refText = strings.TrimSpace(refText + "\n" + strings.Join(voiceNotes, "\n"))
+	}
+	b.rememberRef(ev.MsgIdx(), ev.Author.Username, refText, images, files)
+
+	notes := append(append([]string(nil), voiceNotes...), extraNotes...)
+	if len(notes) > 0 {
+		text = strings.TrimSpace(text + "\n\n" + strings.Join(notes, "\n"))
+	}
+
+	// Resolve quoted message context (inline msg_elements + persisted ref_msg_idx cache).
+	quoteText, quoteImages := b.resolveQuote(ev)
+	if len(quoteImages) > 0 {
+		seen := make(map[string]bool, len(quoteImages)+len(images))
+		merged := make([]string, 0, len(quoteImages)+len(images))
+		for _, p := range quoteImages {
+			if !seen[p] {
+				seen[p] = true
+				merged = append(merged, p)
+			}
+		}
+		for _, p := range images {
+			if !seen[p] {
+				seen[p] = true
+				merged = append(merged, p)
+			}
+		}
+		images = merged
+	}
+	if text == "" && len(images) == 0 && quoteText == "" {
+		return nil
+	}
+	if text == "" && len(images) > 0 {
+		text = "[image]"
+	}
+
+	// Prepend quoted message context when available.
+	if quoteText != "" {
+		if text == "" {
+			text = "[引用消息: " + quoteText + "]"
+		} else {
+			text = "[引用消息: " + quoteText + "]\n\n" + text
+		}
+	}
+	if ev.IsGroup() && ev.Author.Username != "" {
+		text = ev.Author.Username + ": " + text
+	}
+
+	return b.dispatch(ev, chatID, text, images)
+}
+
+func isRegularFile(p string) bool {
+	if p == "" {
+		return false
+	}
+	st, err := os.Stat(p)
+	return err == nil && st.Mode().IsRegular()
+}
+
+func (b *bridge) extractAttachments(subDir string, atts []qqbotapi.Attachment) (images, files, voiceNotes, extraNotes []string) {
+	dir := filepath.Join(b.s.cfg.DataDir, "qqbot-media", subDir)
+	for i, att := range atts {
 		if att.IsVoice() {
 			if tr := strings.TrimSpace(att.ASRReferText); tr != "" {
-				notes = append(notes, "[语音]: "+tr)
+				voiceNotes = append(voiceNotes, "[语音]: "+tr)
 				continue
 			}
 			// Fallback when platform did not include asr_refer_text: download file for reference.
@@ -437,17 +633,16 @@ func (b *bridge) handleMessage(ev *qqbotapi.MessageEvent) error {
 				if name == "" {
 					name = fmt.Sprintf("voice-%d.amr", i+1)
 				}
-				dir := filepath.Join(b.s.cfg.DataDir, "qqbot-media", safeName(ev.ID))
 				dctx, cancel := context.WithTimeout(b.ctx, 2*time.Minute)
 				p, err := b.api.DownloadAttachment(dctx, att.URL, dir, name)
 				cancel()
 				if err != nil {
 					b.logf("voice download failed: %v", err)
-					notes = append(notes, "[用户发送了一段语音，但未返回转写文本且下载失败]")
+					voiceNotes = append(voiceNotes, "[用户发送了一段语音，但未返回转写文本且下载失败]")
 				} else if tr := b.transcribeCloudSTT(p); tr != "" {
-					notes = append(notes, "[语音]: "+tr)
+					voiceNotes = append(voiceNotes, "[语音]: "+tr)
 				} else {
-					notes = append(notes, "[用户发送了一段语音文件: "+p+"]")
+					voiceNotes = append(voiceNotes, "[用户发送了一段语音文件: "+p+"]")
 				}
 			}
 			continue
@@ -459,56 +654,193 @@ func (b *bridge) handleMessage(ev *qqbotapi.MessageEvent) error {
 		if name == "" {
 			name = fmt.Sprintf("att-%d", i+1)
 		}
-		dir := filepath.Join(b.s.cfg.DataDir, "qqbot-media", safeName(ev.ID))
 		dctx, cancel := context.WithTimeout(b.ctx, 2*time.Minute)
 		p, err := b.api.DownloadAttachment(dctx, att.URL, dir, name)
 		cancel()
 		if err != nil {
 			b.logf("attachment download failed: %v", err)
-			notes = append(notes, "[附件下载失败]")
+			extraNotes = append(extraNotes, "[附件下载失败]")
 			continue
 		}
 		if att.IsImage() {
 			images = append(images, p)
+			extraNotes = append(extraNotes, "[图片: "+p+"]")
 		} else {
-			notes = append(notes, "[用户发送了文件: "+p+"]")
+			files = append(files, p)
+			extraNotes = append(extraNotes, "[用户发送了文件: "+p+"]")
 		}
 	}
-
-	if len(notes) > 0 {
-		text = strings.TrimSpace(text + "\n\n" + strings.Join(notes, "\n"))
-	}
-	if text == "" && len(images) == 0 {
-		return nil
-	}
-	if text == "" {
-		text = "[image]"
-	}
-
-	// Prepend quoted message context when available.
-	if q := b.resolveQuoteContext(ev); q != "" {
-		text = "[引用消息: " + q + "]\n\n" + text
-	}
-	if ev.IsGroup() && ev.Author.Username != "" {
-		text = ev.Author.Username + ": " + text
-	}
-
-	return b.dispatch(ev, chatID, text, images)
+	return images, files, voiceNotes, extraNotes
 }
 
-func (b *bridge) resolveQuoteContext(ev *qqbotapi.MessageEvent) string {
-	if inline := ev.QuotedElementText(); inline != "" {
-		return cut16(inline, 300)
+func summarizeMsgElements(elems []qqbotapi.MsgElement, depth int) []map[string]any {
+	if len(elems) == 0 || depth >= 3 {
+		return nil
 	}
-	if refIdx := ev.RefMsgIdx(); refIdx != "" {
-		if entry, ok := b.lookupRef(refIdx); ok {
-			if entry.sender != "" {
-				return entry.sender + ": " + entry.text
+	out := make([]map[string]any, 0, len(elems))
+	for i := range elems {
+		el := &elems[i]
+		m := map[string]any{
+			"msg_type":    el.MessageType,
+			"content_len": len(el.Content),
+		}
+		if el.MsgIdx != "" {
+			m["msg_idx"] = el.MsgIdx
+		}
+		if el.Author != nil && el.Author.Username != "" {
+			m["has_author"] = true
+		}
+		if el.ARKData != nil && el.ARKData.ARKName != "" {
+			m["ark_name"] = el.ARKData.ARKName
+		}
+		if len(el.Attachments) > 0 {
+			atts := make([]map[string]any, 0, len(el.Attachments))
+			for _, a := range el.Attachments {
+				atts = append(atts, map[string]any{
+					"content_type": a.ContentType,
+					"filename":     a.Filename,
+					"has_url":      a.URL != "",
+					"has_asr":      strings.TrimSpace(a.ASRReferText) != "",
+				})
 			}
-			return entry.text
+			m["attachments"] = atts
+		}
+		if children := summarizeMsgElements(el.MsgElements, depth+1); len(children) > 0 {
+			m["msg_elements"] = children
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+func quoteDebugJSON(ev *qqbotapi.MessageEvent) string {
+	var scene any
+	if ev.MessageScene != nil {
+		ext := make([]string, 0, len(ev.MessageScene.Ext))
+		for _, entry := range ev.MessageScene.Ext {
+			k, _, ok := strings.Cut(entry, "=")
+			lk := strings.ToLower(strings.TrimSpace(k))
+			switch {
+			case !ok:
+				ext = append(ext, "<redacted>")
+			case lk == "msg_idx" || lk == "ref_msg_idx" || lk == "sessionid" || lk == "sub_source":
+				ext = append(ext, entry)
+			default:
+				ext = append(ext, k+"=<redacted>")
+			}
+		}
+		scene = map[string]any{
+			"source": ev.MessageScene.Source,
+			"ext":    ext,
 		}
 	}
-	return ""
+	raw, err := json.Marshal(map[string]any{
+		"message_scene":     scene,
+		"message_reference": ev.MessageReference,
+		"msg_elements":      summarizeMsgElements(ev.MsgElements, 0),
+	})
+	if err != nil {
+		return "<marshal error>"
+	}
+	s := string(raw)
+	if len(s) > 800 {
+		return cut16(s, 800) + "…"
+	}
+	return s
+}
+
+func (b *bridge) resolveQuote(ev *qqbotapi.MessageEvent) (string, []string) {
+	var parts []string
+	var quoteImages []string
+	seenImg := map[string]bool{}
+	addImg := func(p string) {
+		if p != "" && !seenImg[p] {
+			seenImg[p] = true
+			quoteImages = append(quoteImages, p)
+		}
+	}
+
+	source := "none"
+
+	// Priority 1: QQ pushed msg_elements (primary).
+	inlineText := ev.QuotedElementText()
+	hasInline := inlineText != ""
+	if inlineText != "" {
+		parts = append(parts, cut16(inlineText, 1200))
+	}
+	var failedNotes []string
+	if qAtts := ev.QuotedAttachments(); len(qAtts) > 0 {
+		qImgs, qFiles, qVoice, qExtra := b.extractAttachments(safeName(ev.ID)+"-ref", qAtts)
+		if len(qImgs) > 0 || len(qFiles) > 0 {
+			hasInline = true
+		}
+		for _, vn := range qVoice {
+			if !strings.Contains(vn, "下载失败") {
+				hasInline = true
+			}
+			if !strings.Contains(inlineText, vn) {
+				parts = append(parts, vn)
+			}
+		}
+		for _, p := range qImgs {
+			addImg(p)
+		}
+		for _, ex := range qExtra {
+			if ex == "[附件下载失败]" {
+				failedNotes = append(failedNotes, ex)
+			} else {
+				parts = append(parts, ex)
+			}
+		}
+	}
+	if hasInline {
+		source = "msg_elements"
+	}
+
+	// Priority 2: Local ref_msg_idx cache (fallback ONLY when msg_elements had no usable content).
+	refIdx := ev.RefMsgIdx()
+	if !hasInline && refIdx != "" {
+		if entry, ok := b.lookupRef(refIdx); ok {
+			usedCache := false
+			if entry.Text != "" {
+				usedCache = true
+				if entry.Sender != "" {
+					parts = append(parts, entry.Sender+": "+entry.Text)
+				} else {
+					parts = append(parts, entry.Text)
+				}
+			}
+			for _, p := range entry.Images {
+				if isRegularFile(p) {
+					usedCache = true
+					addImg(p)
+					parts = append(parts, "[图片: "+p+"]")
+				}
+			}
+			for _, p := range entry.Files {
+				if isRegularFile(p) {
+					usedCache = true
+					parts = append(parts, "[文件: "+p+"]")
+				}
+			}
+			if usedCache {
+				source = "ref_cache"
+			}
+		}
+	}
+	if !hasInline && source != "ref_cache" && len(failedNotes) > 0 {
+		parts = append(parts, failedNotes...)
+	}
+
+	quoteText := strings.TrimSpace(strings.Join(parts, "\n"))
+	if refIdx != "" || ev.MessageType == 103 || len(ev.MsgElements) > 0 || ev.MessageReference != nil {
+		b.logf("quote resolved: source=%s type=%d ref_idx=%s elements=%d text_len=%d images=%d",
+			source, ev.MessageType, refIdx, len(ev.MsgElements), len(quoteText), len(quoteImages))
+	}
+	if quoteText == "" && len(quoteImages) == 0 && (refIdx != "" || ev.MessageType == 103) {
+		return "[引用了一条更早的历史消息，暂未缓存其原内容]", nil
+	}
+	return quoteText, quoteImages
 }
 
 // ── SQLite / mapping helpers ──

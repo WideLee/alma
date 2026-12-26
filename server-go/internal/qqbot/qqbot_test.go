@@ -1100,7 +1100,7 @@ func TestApprovalFallbackAndTextReply(t *testing.T) {
 				t.Fatalf("status %d: empty senderID must not resolve approval", failStatus)
 			}
 
-			// Reply "1" resolves allow_once.
+			// Reply "1" resolves allow_once silently (no ack message sent).
 			if !b.tryConsumePendingApproval(c2cChat, "U1", c2cTarget, "in-3", "1") {
 				t.Fatalf("status %d: expected reply '1' to resolve approval", failStatus)
 			}
@@ -1108,7 +1108,13 @@ func TestApprovalFallbackAndTextReply(t *testing.T) {
 			if !dec.Approved || dec.Action != "allow_once" {
 				t.Fatalf("status %d: expected allow_once, got %+v", failStatus, dec)
 			}
-			waitMatch(func(s string) bool { return strings.Contains(s, "已允许一次") }, "allow_once ack")
+			time.Sleep(50 * time.Millisecond)
+			mu.Lock()
+			gotCount := len(sentBodies)
+			mu.Unlock()
+			if gotCount != 2 {
+				t.Fatalf("status %d: expected silent approval (only card + fallback = 2 sends), got %d: %v", failStatus, gotCount, sentBodies)
+			}
 		})
 	}
 
@@ -1247,5 +1253,209 @@ func TestApprovalFallbackAndTextReply(t *testing.T) {
 	b.mu.Unlock()
 	if leftA != 0 || leftOrder != 0 {
 		t.Fatalf("expected pendingA and pendingAOrder empty, got %d / %d", leftA, leftOrder)
+	}
+}
+
+func TestQuoteImageAndPersistence(t *testing.T) {
+	dir := t.TempDir()
+	db := openTestDB(t)
+	defer db.Close()
+
+	// Minimal 1x1 PNG bytes.
+	pngBytes, _ := base64.StdEncoding.DecodeString("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")
+
+	genReqCh := make(chan *jsonx.Object, 8)
+	wsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.CloseNow()
+		for {
+			_, raw, err := c.Read(r.Context())
+			if err != nil {
+				return
+			}
+			v, _ := jsonx.Parse(raw)
+			o, _ := jsonx.AsObject(v)
+			if o != nil && o.Val("type") == "generate_response" {
+				genReqCh <- sub(o, "data")
+			}
+		}
+	}))
+	defer wsSrv.Close()
+
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/app/getAppAccessToken":
+			_, _ = w.Write([]byte(`{"access_token":"tok","expires_in":7200}`))
+		case strings.HasPrefix(r.URL.Path, "/img/"):
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(pngBytes)
+		case strings.HasSuffix(r.URL.Path, "/files"):
+			_, _ = w.Write([]byte(`{"file_info":"fi-bot","ttl":3600}`))
+		case strings.HasSuffix(r.URL.Path, "/messages"):
+			_, _ = w.Write([]byte(`{"id":"m-bot-1","ext_info":{"ref_idx":"REFIDX_BOT_IMG"}}`))
+		default:
+			_, _ = w.Write([]byte(`{"id":"m-ok"}`))
+		}
+	}))
+	defer apiSrv.Close()
+
+	store := jsonx.NewObject()
+	store.Set("qqbot", obj("enabled", true, "appId", "1", "clientSecret", "s", "defaultModel", "p:m", "streaming", false, "markdownSupport", true))
+	wsURL := "ws" + strings.TrimPrefix(wsSrv.URL, "http")
+	cfg := Config{
+		DB:        func() *sql.DB { return db },
+		DataDir:   dir,
+		WSURL:     func() string { return wsURL },
+		Settings:  func(context.Context) (*jsonx.Object, error) { return store, nil },
+		APIBase:   apiSrv.URL,
+		TokenBase: apiSrv.URL,
+		Backoff:   10 * time.Millisecond,
+	}
+
+	// 1. Inbound image-only message (empty text) caches local path to qqbot-refs.json.
+	svc1 := New(cfg)
+	b1 := newBridge(svc1, ReadSettings(store))
+	go b1.wsLoop()
+	b1.waitForSocket()
+	if err := b1.handleMessage(&qqbotapi.MessageEvent{
+		EventType:    qqbotapi.EventC2CMessageCreate,
+		ID:           "img-msg-1",
+		Content:      "",
+		Author:       qqbotapi.Author{UserOpenID: "u1", Username: "smartyi"},
+		Attachments:  []qqbotapi.Attachment{{URL: apiSrv.URL + "/img/one.png", ContentType: "image/png", Filename: "one.png"}},
+		MessageScene: &qqbotapi.MessageScene{Ext: []string{"msg_idx=REFIDX_IMG1"}},
+	}); err != nil {
+		b1.stop()
+		t.Fatalf("handleMessage image-only: %v", err)
+	}
+	<-genReqCh
+	b1.stop()
+
+	refFile := filepath.Join(dir, "qqbot-refs.json")
+	if _, err := os.Stat(refFile); err != nil {
+		t.Fatalf("expected persisted qqbot-refs.json: %v", err)
+	}
+
+	// 2. Simulate restart: fresh bridge loads REFIDX_IMG1 from disk.
+	svc2 := New(cfg)
+	b2 := newBridge(svc2, ReadSettings(store))
+	go b2.wsLoop()
+	defer b2.stop()
+	b2.waitForSocket()
+
+	entry, ok := b2.lookupRef("REFIDX_IMG1")
+	if !ok || len(entry.Images) != 1 {
+		t.Fatalf("expected REFIDX_IMG1 with 1 image loaded after restart, got ok=%v entry=%+v", ok, entry)
+	}
+
+	// 3. Quote REFIDX_IMG1 by text -> quoted image path + base64 image part included.
+	if err := b2.handleMessage(&qqbotapi.MessageEvent{
+		EventType:    qqbotapi.EventC2CMessageCreate,
+		ID:           "quote-1",
+		MessageType:  103,
+		Content:      "把这张图发给我",
+		Author:       qqbotapi.Author{UserOpenID: "u1", Username: "smartyi"},
+		MessageScene: &qqbotapi.MessageScene{Ext: []string{"ref_msg_idx=REFIDX_IMG1"}},
+	}); err != nil {
+		t.Fatalf("handleMessage quote-1: %v", err)
+	}
+	gen := <-genReqCh
+	umJSON := jsonx.MarshalString(sub(gen, "userMessage"))
+	if !strings.Contains(umJSON, "[引用消息:") || !strings.Contains(umJSON, entry.Images[0]) || !strings.Contains(umJSON, "data:image/png;base64,") {
+		t.Fatalf("expected quoted image path and base64 data URL in userMessage: %s", umJSON)
+	}
+
+	// 4. Inline message_type=103 quote with BOTH msg_elements and cached ref_msg_idx:
+	//    msg_elements must take strict priority (only 1 image part, no duplicate from ref cache).
+	b2.take(str(gen.Val("threadId")))
+	if err := b2.handleMessage(&qqbotapi.MessageEvent{
+		EventType:    qqbotapi.EventC2CMessageCreate,
+		ID:           "quote-inline",
+		MessageType:  103,
+		Content:      "这是什么图",
+		Author:       qqbotapi.Author{UserOpenID: "u1", Username: "smartyi"},
+		MessageScene: &qqbotapi.MessageScene{Ext: []string{"ref_msg_idx=REFIDX_IMG1"}},
+		MsgElements: []qqbotapi.MsgElement{
+			{
+				Author:      &qqbotapi.Author{Username: "smartyi"},
+				Content:     "原图说明",
+				Attachments: []qqbotapi.Attachment{{URL: apiSrv.URL + "/img/inline.png", ContentType: "image/png", Filename: "inline.png"}},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("handleMessage quote-inline: %v", err)
+	}
+	gen = <-genReqCh
+	umJSON = jsonx.MarshalString(sub(gen, "userMessage"))
+	if !strings.Contains(umJSON, "原图说明") || !strings.Contains(umJSON, "[图片:") || !strings.Contains(umJSON, "data:image/png;base64,") {
+		t.Fatalf("expected inline quoted image and text in userMessage: %s", umJSON)
+	}
+	if strings.Contains(umJSON, entry.Images[0]) {
+		t.Fatalf("expected msg_elements priority over ref_cache (should not include cached %s): %s", entry.Images[0], umJSON)
+	}
+	if got := strings.Count(umJSON, "data:image/png;base64,"); got != 1 {
+		t.Fatalf("expected exactly 1 image part from msg_elements, got %d: %s", got, umJSON)
+	}
+
+	// 5. Bot-sent image via sendFiles stores ext_info.ref_idx and resolves on quote.
+	b2.take(str(gen.Val("threadId")))
+	botImg := filepath.Join(dir, "bot-out.png")
+	if err := os.WriteFile(botImg, pngBytes, 0o600); err != nil {
+		t.Fatalf("write botImg: %v", err)
+	}
+	b2.sendFiles(qqbotapi.Target{Scope: qqbotapi.ScopeC2C, ID: "u1"}, "in-bot", []string{botImg})
+	if err := b2.handleMessage(&qqbotapi.MessageEvent{
+		EventType:    qqbotapi.EventC2CMessageCreate,
+		ID:           "quote-bot-img",
+		MessageType:  103,
+		Content:      "再发一遍",
+		Author:       qqbotapi.Author{UserOpenID: "u1", Username: "smartyi"},
+		MessageScene: &qqbotapi.MessageScene{Ext: []string{"ref_msg_idx=REFIDX_BOT_IMG"}},
+	}); err != nil {
+		t.Fatalf("handleMessage quote-bot-img: %v", err)
+	}
+	gen = <-genReqCh
+	umJSON = jsonx.MarshalString(sub(gen, "userMessage"))
+	if !strings.Contains(umJSON, botImg) || !strings.Contains(umJSON, "data:image/png;base64,") {
+		t.Fatalf("expected bot-sent image path and base64 in userMessage: %s", umJSON)
+	}
+
+	// 6. Unknown ref_msg_idx produces explicit fallback notice so Alma does not guess.
+	b2.take(str(gen.Val("threadId")))
+	if err := b2.handleMessage(&qqbotapi.MessageEvent{
+		EventType:    qqbotapi.EventC2CMessageCreate,
+		ID:           "quote-miss",
+		MessageType:  103,
+		Content:      "这是啥",
+		Author:       qqbotapi.Author{UserOpenID: "u1", Username: "smartyi"},
+		MessageScene: &qqbotapi.MessageScene{Ext: []string{"ref_msg_idx=REFIDX_OLD"}},
+	}); err != nil {
+		t.Fatalf("handleMessage quote-miss: %v", err)
+	}
+	gen = <-genReqCh
+	umJSON = jsonx.MarshalString(sub(gen, "userMessage"))
+	if !strings.Contains(umJSON, "暂未缓存其原内容") {
+		t.Fatalf("expected fallback notice for unknown ref_msg_idx: %s", umJSON)
+	}
+
+	// 7. quoteDebugJSON must redact non-allowlisted ext keys and omit attachment URL query strings / raw content.
+	dbg := quoteDebugJSON(&qqbotapi.MessageEvent{
+		MessageType:  103,
+		MessageScene: &qqbotapi.MessageScene{Source: "c2c", Ext: []string{"ref_msg_idx=REF1", "auth_token=SECRET123", "sig=SIG456"}},
+		MsgElements: []qqbotapi.MsgElement{{
+			Content:     "sensitive text body",
+			Attachments: []qqbotapi.Attachment{{ContentType: "image/png", Filename: "a.png", URL: "https://example.com/a.png?token=URLTOK"}},
+		}},
+	})
+	for _, forbidden := range []string{"SECRET123", "SIG456", "URLTOK", "sensitive text body"} {
+		if strings.Contains(dbg, forbidden) {
+			t.Fatalf("quoteDebugJSON leaked %q: %s", forbidden, dbg)
+		}
+	}
+	if !strings.Contains(dbg, "ref_msg_idx=REF1") || !strings.Contains(dbg, `"content_len":19`) {
+		t.Fatalf("quoteDebugJSON missing expected safe summary: %s", dbg)
 	}
 }

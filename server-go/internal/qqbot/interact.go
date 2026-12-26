@@ -78,17 +78,6 @@ func buttonPermFor(_ qqbotapi.Target, _ string) qqbotapi.ButtonPermission {
 	return qqbotapi.ButtonPermission{Type: 2}
 }
 
-func approvalResultLabel(action string) string {
-	switch action {
-	case "allow_once":
-		return "已允许一次 ✅"
-	case "allow_always":
-		return "已始终允许 ⭐"
-	default:
-		return "已拒绝 ❌"
-	}
-}
-
 func parseApprovalReply(text string) (string, bool) {
 	switch strings.ToLower(strings.TrimSpace(text)) {
 	case "1", "允许", "允许一次", "同意", "确认", "y", "yes", "ok", "allow", "allow_once":
@@ -118,7 +107,7 @@ func (b *bridge) sendInteractiveCard(target qqbotapi.Target, inboundMsgID, mdTex
 	cancel()
 	if err == nil {
 		if resp != nil && resp.ExtInfo.RefIdx != "" {
-			b.rememberRef(resp.ExtInfo.RefIdx, "Alma", mdText)
+			b.rememberRef(resp.ExtInfo.RefIdx, "Alma", mdText, nil, nil)
 		}
 		return true
 	}
@@ -144,7 +133,7 @@ func (b *bridge) sendInteractiveCard(target qqbotapi.Target, inboundMsgID, mdTex
 		return false
 	}
 	if resp2 != nil && resp2.ExtInfo.RefIdx != "" {
-		b.rememberRef(resp2.ExtInfo.RefIdx, "Alma", plainText)
+		b.rememberRef(resp2.ExtInfo.RefIdx, "Alma", plainText, nil, nil)
 	}
 	return true
 }
@@ -265,6 +254,7 @@ func (b *bridge) onApprovalEvent(raw []byte) {
 			},
 		},
 	}
+	b.logf("approval show: req=%s tool=%s chat=%s", reqID, toolName, t.chatID)
 	go func() {
 		if !b.sendInteractiveCard(t.target, t.msgID, mdText, plainText, kb) {
 			b.mu.Lock()
@@ -475,6 +465,7 @@ func (b *bridge) handleInteraction(ev *qqbotapi.InteractionEvent) {
 
 		b.ackInteraction(ev.ID, 0)
 		ok := b.s.cfg.Approvals.Respond(reqID, obj("action", action))
+		b.logf("approval click: req=%s action=%s ok=%v", reqID, action, ok)
 		b.mu.Lock()
 		b.deletePendingApprovalLocked(reqID)
 		b.mu.Unlock()
@@ -482,7 +473,6 @@ func (b *bridge) handleInteraction(ev *qqbotapi.InteractionEvent) {
 			b.replyStatic(target, msgID, "ℹ️ 该确认请求已在其他端处理或已过期。", nil)
 			return
 		}
-		b.replyStatic(target, msgID, approvalResultLabel(action), nil)
 		return
 	}
 
@@ -578,11 +568,9 @@ func (b *bridge) tryConsumePendingApproval(chatID, senderID string, target qqbot
 	b.deletePendingApprovalLocked(reqID)
 	b.mu.Unlock()
 
-	if !b.s.cfg.Approvals.Respond(reqID, obj("action", action)) {
-		return false
-	}
-	b.replyStatic(target, msgID, approvalResultLabel(action), nil)
-	return true
+	ok = b.s.cfg.Approvals.Respond(reqID, obj("action", action))
+	b.logf("approval text: req=%s action=%s ok=%v", reqID, action, ok)
+	return ok
 }
 
 func (b *bridge) tryConsumePendingQuestion(chatID, senderID string, target qqbotapi.Target, msgID, text string) bool {

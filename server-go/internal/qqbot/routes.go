@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -186,6 +187,9 @@ func (s *Service) ChatSend(ctx context.Context, req *jsonx.Object) (*jsonx.Objec
 			}
 			if resp != nil {
 				lastID = resp.ID
+				if resp.ExtInfo.RefIdx != "" {
+					b.rememberRef(resp.ExtInfo.RefIdx, "Alma", ch, nil, nil)
+				}
 			}
 		}
 	case "photo", "document", "video", "voice":
@@ -199,6 +203,16 @@ func (s *Service) ChatSend(ctx context.Context, req *jsonx.Object) (*jsonx.Objec
 		resp, err = b.api.SendLocalFile(ctx, target, fp, caption, qqbotapi.SendOptions{})
 		if resp != nil {
 			lastID = resp.ID
+			if err == nil {
+				b.logf("sent file: target=%s file=%s ref_idx=%s", target.ChatID(), filepath.Base(fp), resp.ExtInfo.RefIdx)
+				if resp.ExtInfo.RefIdx != "" {
+					if qqbotapi.DetectMediaType(fp) == qqbotapi.MediaImage {
+						b.rememberRef(resp.ExtInfo.RefIdx, "Alma", caption, []string{fp}, nil)
+					} else {
+						b.rememberRef(resp.ExtInfo.RefIdx, "Alma", caption, nil, []string{fp})
+					}
+				}
+			}
 		}
 	default:
 		err = errors.New("unknown send kind")

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -704,7 +705,7 @@ func (b *bridge) complete(threadID, assistantMessageID string) {
 		err := t.stream.Finish(fctx, nil)
 		cancel()
 		if ref := t.stream.RefIdx(); ref != "" {
-			b.rememberRef(ref, "Alma", rawAnswer)
+			b.rememberRef(ref, "Alma", rawAnswer, nil, nil)
 		}
 		if err == nil && (t.stream.Opened() || t.stream.SentText() != "") {
 			// Stream succeeded — log, upload extracted + tool-result files, done.
@@ -802,7 +803,7 @@ func (b *bridge) replyStatic(target qqbotapi.Target, inboundMsgID, text string, 
 			return
 		}
 		if resp != nil && resp.ExtInfo.RefIdx != "" {
-			b.rememberRef(resp.ExtInfo.RefIdx, "Alma", ch)
+			b.rememberRef(resp.ExtInfo.RefIdx, "Alma", ch, nil, nil)
 		}
 	}
 }
@@ -811,10 +812,23 @@ func (b *bridge) sendFiles(target qqbotapi.Target, inboundMsgID string, files []
 	for _, f := range files {
 		msgID, seq := b.limiter.Next(inboundMsgID)
 		ctx, cancel := context.WithTimeout(b.ctx, 5*time.Minute)
-		_, err := b.api.SendLocalFile(ctx, target, f, "", qqbotapi.SendOptions{MsgID: msgID, MsgSeq: seq})
+		resp, err := b.api.SendLocalFile(ctx, target, f, "", qqbotapi.SendOptions{MsgID: msgID, MsgSeq: seq})
 		cancel()
 		if err != nil {
 			b.logf("file send failed (%s): %v", f, err)
+			continue
+		}
+		refIdx := ""
+		if resp != nil {
+			refIdx = resp.ExtInfo.RefIdx
+		}
+		b.logf("sent file: target=%s file=%s ref_idx=%s", target.ChatID(), filepath.Base(f), refIdx)
+		if refIdx != "" {
+			if qqbotapi.DetectMediaType(f) == qqbotapi.MediaImage {
+				b.rememberRef(refIdx, "Alma", "", []string{f}, nil)
+			} else {
+				b.rememberRef(refIdx, "Alma", "", nil, []string{f})
+			}
 		}
 	}
 }

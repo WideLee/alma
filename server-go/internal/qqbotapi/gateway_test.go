@@ -123,3 +123,59 @@ func TestGatewayLifecycleAndResume(t *testing.T) {
 		t.Fatalf("expected WS handshake User-Agent %q, got %q", DefaultUserAgent, got)
 	}
 }
+
+func TestQuoteElementsAndAttachments(t *testing.T) {
+	ev := &MessageEvent{
+		EventType:   EventC2CMessageCreate,
+		ID:          "m-quote",
+		MessageType: 103,
+		Content:     "把这张图发给我",
+		Attachments: []Attachment{
+			{URL: "https://example.com/dup.png", ContentType: "image/png", Filename: "dup.png"},
+		},
+		MsgElements: []MsgElement{
+			{
+				MsgIdx:  "REFIDX_NESTED_0",
+				Author:  &Author{Username: "smartyi"},
+				Content: "看这张图",
+				Attachments: []Attachment{
+					{URL: "https://example.com/dup.png", ContentType: "image/png", Filename: "dup.png"},
+					{URL: "https://example.com/ref.png", ContentType: "image/png", Filename: "ref.png"},
+				},
+				MsgElements: []MsgElement{
+					{
+						Author:  &Author{Username: "Alma"},
+						ARKData: &ARKData{ARKName: "card", Fields: map[string]string{"title": "demo", "a": "1"}},
+						Attachments: []Attachment{
+							{ContentType: "voice", ASRReferText: "你好语音"},
+							{URL: "https://example.com/deep.jpg", ContentType: "image/jpeg", Filename: "deep.jpg"},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	if got := ev.RefMsgIdx(); got != "REFIDX_NESTED_0" {
+		t.Fatalf("RefMsgIdx = %q, want REFIDX_NESTED_0", got)
+	}
+	evRef := &MessageEvent{MessageReference: &MessageReference{MessageID: "REF_BY_FIELD"}}
+	if got := evRef.RefMsgIdx(); got != "REF_BY_FIELD" {
+		t.Fatalf("MessageReference RefMsgIdx = %q, want REF_BY_FIELD", got)
+	}
+
+	qt := ev.QuotedElementText()
+	for _, want := range []string{"smartyi: 看这张图", "Alma: [卡片] card a=1 title=demo", "[语音]: 你好语音"} {
+		if !strings.Contains(qt, want) {
+			t.Fatalf("QuotedElementText missing %q in %q", want, qt)
+		}
+	}
+
+	atts := ev.QuotedAttachments()
+	if len(atts) != 3 {
+		t.Fatalf("expected 3 deduped quoted attachments (ref.png, voice ASR, deep.jpg), got %d: %+v", len(atts), atts)
+	}
+	if atts[0].URL != "https://example.com/ref.png" || atts[1].ASRReferText != "你好语音" || atts[2].URL != "https://example.com/deep.jpg" {
+		t.Fatalf("unexpected quoted attachments: %+v", atts)
+	}
+}

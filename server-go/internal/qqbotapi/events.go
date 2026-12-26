@@ -2,6 +2,7 @@ package qqbotapi
 
 import (
 	"regexp"
+	"sort"
 	"strings"
 )
 
@@ -61,11 +62,29 @@ type MessageScene struct {
 	Ext          []string `json:"ext,omitempty"`
 }
 
+// ARKData holds structured card metadata carried by a message or quoted element.
+type ARKData struct {
+	Prompt  string            `json:"prompt,omitempty"`
+	ARKType string            `json:"ark_type,omitempty"`
+	ARKName string            `json:"ark_name,omitempty"`
+	Fields  map[string]string `json:"fields,omitempty"`
+}
+
+// MessageReference identifies an explicit message reference.
+type MessageReference struct {
+	MessageID             string `json:"message_id,omitempty"`
+	IgnoreGetMessageError bool   `json:"ignore_get_message_error,omitempty"`
+}
+
 // MsgElement represents a quoted or structured element pushed with a message.
 type MsgElement struct {
 	MsgIdx      string       `json:"msg_idx,omitempty"`
+	Author      *Author      `json:"author,omitempty"`
+	MessageType int          `json:"message_type,omitempty"`
 	Content     string       `json:"content,omitempty"`
 	Attachments []Attachment `json:"attachments,omitempty"`
+	ARKData     *ARKData     `json:"ark_data,omitempty"`
+	MsgElements []MsgElement `json:"msg_elements,omitempty"`
 }
 
 // Author identifies the sender of a C2C or group message.
@@ -88,9 +107,11 @@ type MessageEvent struct {
 	Author       Author        `json:"author"`
 	GroupOpenID  string        `json:"group_openid,omitempty"`
 	MessageType  int           `json:"message_type,omitempty"`
-	Attachments  []Attachment  `json:"attachments,omitempty"`
-	MessageScene *MessageScene `json:"message_scene,omitempty"`
-	MsgElements  []MsgElement  `json:"msg_elements,omitempty"`
+	Attachments      []Attachment      `json:"attachments,omitempty"`
+	ARKData          *ARKData          `json:"ark_data,omitempty"`
+	MessageScene     *MessageScene     `json:"message_scene,omitempty"`
+	MessageReference *MessageReference `json:"message_reference,omitempty"`
+	MsgElements      []MsgElement      `json:"msg_elements,omitempty"`
 }
 
 // IsGroup reports whether the event came from a group chat.
@@ -153,6 +174,8 @@ func (m *MessageEvent) MsgIdx() string {
 	return ""
 }
 
+const maxElementWalkDepth = 3
+
 // RefMsgIdx returns the referenced (quoted) message's index, if any.
 func (m *MessageEvent) RefMsgIdx() string {
 	if m.MessageScene != nil {
@@ -165,14 +188,56 @@ func (m *MessageEvent) RefMsgIdx() string {
 			}
 		}
 	}
+	if m.MessageReference != nil {
+		if id := strings.TrimSpace(m.MessageReference.MessageID); id != "" {
+			return id
+		}
+	}
+	var walk func(elems []MsgElement, depth int) string
+	walk = func(elems []MsgElement, depth int) string {
+		if depth >= maxElementWalkDepth {
+			return ""
+		}
+		for i := range elems {
+			if id := strings.TrimSpace(elems[i].MsgIdx); id != "" {
+				return id
+			}
+			if id := walk(elems[i].MsgElements, depth+1); id != "" {
+				return id
+			}
+		}
+		return ""
+	}
 	if m.MessageType == 103 {
-		for _, el := range m.MsgElements {
-			if el.MsgIdx != "" {
-				return el.MsgIdx
+		return walk(m.MsgElements, 0)
+	}
+	return ""
+}
+
+func formatARKData(ark *ARKData) string {
+	if ark == nil {
+		return ""
+	}
+	if p := strings.TrimSpace(ark.Prompt); p != "" {
+		return p
+	}
+	var parts []string
+	if n := strings.TrimSpace(ark.ARKName); n != "" {
+		parts = append(parts, n)
+	}
+	if len(ark.Fields) > 0 {
+		keys := make([]string, 0, len(ark.Fields))
+		for k := range ark.Fields {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			if v := strings.TrimSpace(ark.Fields[k]); v != "" {
+				parts = append(parts, k+"="+v)
 			}
 		}
 	}
-	return ""
+	return strings.Join(parts, " ")
 }
 
 // QuotedElementText returns inline quoted content from msg_elements when present.
@@ -181,12 +246,92 @@ func (m *MessageEvent) QuotedElementText() string {
 		return ""
 	}
 	var parts []string
-	for _, el := range m.MsgElements {
-		if t := strings.TrimSpace(el.Content); t != "" {
-			parts = append(parts, t)
+	var walk func(elems []MsgElement, depth int)
+	walk = func(elems []MsgElement, depth int) {
+		if depth >= maxElementWalkDepth {
+			return
+		}
+		for i := range elems {
+			el := &elems[i]
+			var segs []string
+			if t := strings.TrimSpace(el.Content); t != "" {
+				segs = append(segs, t)
+			}
+			if ark := formatARKData(el.ARKData); ark != "" {
+				segs = append(segs, "[卡片] "+ark)
+			}
+			for _, att := range el.Attachments {
+				if att.IsVoice() {
+					if tr := strings.TrimSpace(att.ASRReferText); tr != "" {
+						segs = append(segs, "[语音]: "+tr)
+					}
+				}
+			}
+			if len(segs) > 0 {
+				line := strings.Join(segs, " ")
+				if el.Author != nil {
+					if u := strings.TrimSpace(el.Author.Username); u != "" {
+						line = u + ": " + line
+					}
+				}
+				parts = append(parts, line)
+			}
+			walk(el.MsgElements, depth+1)
 		}
 	}
+	walk(m.MsgElements, 0)
 	return strings.Join(parts, "\n")
+}
+
+// QuotedAttachments returns deduplicated attachments found recursively inside msg_elements.
+func (m *MessageEvent) QuotedAttachments() []Attachment {
+	if len(m.MsgElements) == 0 {
+		return nil
+	}
+	seenURL := make(map[string]struct{}, len(m.Attachments))
+	seenASR := make(map[string]struct{})
+	for _, a := range m.Attachments {
+		if u := strings.TrimSpace(a.URL); u != "" {
+			seenURL[u] = struct{}{}
+		}
+		if tr := strings.TrimSpace(a.ASRReferText); a.IsVoice() && tr != "" {
+			seenASR[tr] = struct{}{}
+		}
+	}
+	var out []Attachment
+	var walk func(elems []MsgElement, depth int)
+	walk = func(elems []MsgElement, depth int) {
+		if depth >= maxElementWalkDepth {
+			return
+		}
+		for i := range elems {
+			for _, a := range elems[i].Attachments {
+				u := strings.TrimSpace(a.URL)
+				tr := strings.TrimSpace(a.ASRReferText)
+				if u != "" {
+					if _, dup := seenURL[u]; dup {
+						continue
+					}
+					seenURL[u] = struct{}{}
+					if a.IsVoice() && tr != "" {
+						seenASR[tr] = struct{}{}
+					}
+					out = append(out, a)
+					continue
+				}
+				if a.IsVoice() && tr != "" {
+					if _, dup := seenASR[tr]; dup {
+						continue
+					}
+					seenASR[tr] = struct{}{}
+					out = append(out, a)
+				}
+			}
+			walk(elems[i].MsgElements, depth+1)
+		}
+	}
+	walk(m.MsgElements, 0)
+	return out
 }
 
 // InteractionResolved holds resolved button click metadata.
