@@ -37,10 +37,139 @@ type turn struct {
 	assistantID  string
 	botBadge     string
 	countedText  map[string]string
-	stream       *qqbotapi.StreamSession
-	streamOpened bool
-	stopWatch    chan struct{}
-	watchOnce    sync.Once
+	stream        *qqbotapi.StreamSession
+	streamOpened  bool
+	streamPending string
+	streamSentAny bool
+	stopWatch     chan struct{}
+	watchOnce     sync.Once
+}
+
+var pathStartRe = lazyre.New(`(?:^|[\s(` + "`" + `"'])(?:/|[a-zA-Z](?::[\\/]?|$))`)
+
+func looksLikePathPrefix(s string) bool {
+	if strings.HasSuffix(s, "`") {
+		return true
+	}
+	return pathStartRe.MatchString(s)
+}
+
+func stripFilesPreserveEdges(s string) string {
+	lines := strings.Split(s, "\n")
+	kept := make([]string, 0, len(lines))
+	inFence := false
+	modified := false
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
+			inFence = !inFence
+			kept = append(kept, line)
+			continue
+		}
+		if inFence {
+			kept = append(kept, line)
+			continue
+		}
+		_, files := SplitFiles(line)
+		if len(files) == 0 {
+			kept = append(kept, line)
+			continue
+		}
+		orig := line
+		for _, p := range files {
+			// Skip markdown link/image targets like ![alt](/path/to/img.png).
+			if strings.Contains(line, "]("+p+")") {
+				continue
+			}
+			line = strings.ReplaceAll(line, "`"+p+"`", "")
+			line = strings.ReplaceAll(line, p, "")
+		}
+		if line != orig {
+			modified = true
+			line = strings.TrimRight(line, " \t\r")
+			if strings.TrimSpace(line) == "" {
+				continue
+			}
+		}
+		kept = append(kept, line)
+	}
+	res := strings.Join(kept, "\n")
+	if modified {
+		res = strings.TrimRight(res, "\r\n")
+	}
+	if strings.TrimSpace(res) == "" {
+		return ""
+	}
+	return res
+}
+
+func (t *turn) feedStreamLocked(delta string) string {
+	if delta == "" {
+		return ""
+	}
+	t.streamPending += delta
+	if strings.TrimSpace(t.streamPending) == "" {
+		return ""
+	}
+	if idx := strings.LastIndexByte(t.streamPending, '\n'); idx >= 0 {
+		completeLines := t.streamPending[:idx+1]
+		tail := t.streamPending[idx+1:]
+		head := strings.TrimRight(completeLines, "\r\n")
+		trailingNL := completeLines[len(head):]
+		out := stripFilesPreserveEdges(head)
+		if tail == "" {
+			if out != "" {
+				t.streamSentAny = true
+				t.streamPending = trailingNL
+				return out
+			}
+			if t.streamSentAny {
+				t.streamPending = trailingNL
+			} else {
+				t.streamPending = ""
+			}
+			return ""
+		}
+		if !looksLikePathPrefix(tail) {
+			t.streamPending = ""
+			if out != "" {
+				t.streamSentAny = true
+				return out + trailingNL + tail
+			}
+			if t.streamSentAny {
+				return trailingNL + tail
+			}
+			t.streamSentAny = true
+			return tail
+		}
+		if out != "" {
+			t.streamSentAny = true
+			t.streamPending = trailingNL + tail
+			return out
+		}
+		if t.streamSentAny {
+			t.streamPending = trailingNL + tail
+		} else {
+			t.streamPending = tail
+		}
+		return ""
+	}
+	if looksLikePathPrefix(t.streamPending) {
+		return ""
+	}
+	out := t.streamPending
+	t.streamPending = ""
+	t.streamSentAny = true
+	return out
+}
+
+func (t *turn) drainStreamLocked() string {
+	rem := t.streamPending
+	t.streamPending = ""
+	if strings.TrimSpace(rem) == "" {
+		return ""
+	}
+	return stripFilesPreserveEdges(rem)
 }
 
 func (t *turn) stopWatchdog() {
@@ -508,12 +637,12 @@ func (b *bridge) handleMessageAdded(threadID string, data *jsonx.Object) {
 			}
 		}
 	}
-	stream := t.stream
-	b.mu.Unlock()
-
 	if add != "" {
-		stream.Append(b.ctx, add)
+		if sendOut := t.feedStreamLocked(add); sendOut != "" {
+			t.stream.Append(b.ctx, sendOut)
+		}
 	}
+	b.mu.Unlock()
 }
 
 func (b *bridge) handleMessageDelta(threadID string, data *jsonx.Object) {
@@ -563,10 +692,10 @@ func (b *bridge) handleMessageDelta(threadID string, data *jsonx.Object) {
 		}
 		t.countedText[mid] += txt
 	}
-	stream := t.stream
+	if sendOut := t.feedStreamLocked(txt); sendOut != "" {
+		t.stream.Append(b.ctx, sendOut)
+	}
 	b.mu.Unlock()
-
-	stream.Append(b.ctx, txt)
 }
 
 func (b *bridge) expireStale() {
@@ -701,11 +830,16 @@ func (b *bridge) complete(threadID, assistantMessageID string) {
 	}
 
 	if t.stream != nil {
+		b.mu.Lock()
+		if tail := t.drainStreamLocked(); tail != "" {
+			t.stream.Append(b.ctx, tail)
+		}
+		b.mu.Unlock()
 		fctx, cancel := context.WithTimeout(b.ctx, 30*time.Second)
 		err := t.stream.Finish(fctx, nil)
 		cancel()
-		if ref := t.stream.RefIdx(); ref != "" {
-			b.rememberRef(ref, "Alma", rawAnswer, nil, nil)
+		if ref := t.stream.RefIdx(); ref != "" && text != "" {
+			b.rememberRef(ref, "Alma", text, nil, nil)
 		}
 		if err == nil && (t.stream.Opened() || t.stream.SentText() != "") {
 			// Stream succeeded — log, upload extracted + tool-result files, done.
@@ -719,9 +853,15 @@ func (b *bridge) complete(threadID, assistantMessageID string) {
 			b.logf("c2c stream failed (fallback to static): %v", err)
 		}
 		if t.stream.Failed() && t.stream.SentText() != "" {
-			// Stream broke mid-way: send only remaining unsent suffix as static fallback.
-			rem := strings.TrimPrefix(rawAnswer, t.stream.SentText())
-			rem = strings.TrimSpace(rem)
+			// Stream broke mid-way: only send the remaining unsent suffix when it matches cleanly.
+			sent := t.stream.SentText()
+			strippedFull := stripFilesPreserveEdges(rawAnswer)
+			rem := ""
+			if strings.HasPrefix(strippedFull, sent) {
+				rem = strings.TrimSpace(strings.TrimPrefix(strippedFull, sent))
+			} else if strings.HasPrefix(text, sent) {
+				rem = strings.TrimSpace(strings.TrimPrefix(text, sent))
+			}
 			if rem != "" {
 				b.replyStatic(t.target, t.msgID, rem, nil)
 			}

@@ -380,8 +380,8 @@ func TestBridgeC2CStreamVoiceGroupAndCommands(t *testing.T) {
 			}
 		}
 	}
-	if got := streamed.String(); got != finalText {
-		t.Fatalf("expected exact streamed text %q without duplication, got %q", finalText, got)
+	if got := streamed.String(); got != "好的！第一段和第二段" {
+		t.Fatalf("expected exact streamed text without path leakage or duplication, got %q", got)
 	}
 	if !sawVoiceUpload {
 		t.Fatalf("expected outbound .mp3 uploaded as MediaVoice (3), got %+v", uploadedFiles)
@@ -1457,5 +1457,97 @@ func TestQuoteImageAndPersistence(t *testing.T) {
 	}
 	if !strings.Contains(dbg, "ref_msg_idx=REF1") || !strings.Contains(dbg, `"content_len":19`) {
 		t.Fatalf("quoteDebugJSON missing expected safe summary: %s", dbg)
+	}
+}
+
+func TestStreamFilePathStripping(t *testing.T) {
+	dir := t.TempDir()
+	imgPath := filepath.Join(dir, "img.png")
+	if err := os.WriteFile(imgPath, []byte("png"), 0o600); err != nil {
+		t.Fatalf("write img: %v", err)
+	}
+
+	cases := []struct {
+		name   string
+		chunks []string
+		want   string
+	}{
+		{
+			name:   "trailing_path_with_blank_lines",
+			chunks: []string{"给你～ 接住 😄", "\n\n", imgPath},
+			want:   "给你～ 接住 😄",
+		},
+		{
+			name:   "trailing_backticked_path_split_across_deltas",
+			chunks: []string{"给你～\n`", imgPath[:len(imgPath)/2], imgPath[len(imgPath)/2:], "`"},
+			want:   "给你～",
+		},
+		{
+			name:   "path_only_reply",
+			chunks: []string{imgPath},
+			want:   "",
+		},
+		{
+			name:   "non_file_url_path_preserved",
+			chunks: []string{"接口 /api/health 返回 200\n", "下一行"},
+			want:   "接口 /api/health 返回 200\n下一行",
+		},
+		{
+			name:   "middle_path_single_chunk",
+			chunks: []string{"第一句\n" + imgPath + "\n第二句"},
+			want:   "第一句\n第二句",
+		},
+		{
+			name:   "middle_path_split_chunks",
+			chunks: []string{"第一句\n", imgPath + "\n", "第二句"},
+			want:   "第一句\n第二句",
+		},
+		{
+			name:   "blank_lines_around_path_single_chunk",
+			chunks: []string{"第一句\n\n" + imgPath + "\n\n第二句"},
+			want:   "第一句\n\n第二句",
+		},
+		{
+			name:   "trailing_path_after_blank_line_single_chunk",
+			chunks: []string{"第一句\n\n" + imgPath},
+			want:   "第一句",
+		},
+		{
+			name:   "fenced_code_block_preserved",
+			chunks: []string{"```bash\n" + imgPath + "\n```"},
+			want:   "```bash\n" + imgPath + "\n```",
+		},
+		{
+			name:   "markdown_image_link_preserved",
+			chunks: []string{"![alt](" + imgPath + ")"},
+			want:   "![alt](" + imgPath + ")",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tr := &turn{}
+			var out strings.Builder
+			for _, c := range tc.chunks {
+				out.WriteString(tr.feedStreamLocked(c))
+			}
+			out.WriteString(tr.drainStreamLocked())
+			if got := out.String(); got != tc.want {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+
+	// Ordinary slashes (URLs, dates, ratios) must NOT stall streaming.
+	for _, s := range []string{"https://example.com/a/b", "2026/12/26", "CI/CD", "A/B"} {
+		if looksLikePathPrefix(s) {
+			t.Fatalf("looksLikePathPrefix(%q) = true, want false", s)
+		}
+	}
+	// Windows path prefixes must be held back.
+	for _, s := range []string{"见 C", "见 C:", `见 C:\Users\a.png`, imgPath} {
+		if !looksLikePathPrefix(s) {
+			t.Fatalf("looksLikePathPrefix(%q) = false, want true", s)
+		}
 	}
 }
