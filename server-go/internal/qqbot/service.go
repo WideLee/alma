@@ -54,9 +54,10 @@ type Config struct {
 	Logf         func(string, ...any)
 	Now          func() time.Time
 	// Optional multi-bot bindings and interactive dispatchers.
-	BoundChannel chanbind.Resolver
-	Approvals    *toolapproval.Dispatcher
-	Questions    *userquestion.Dispatcher
+	ResolveGroupBot func(ctx context.Context, platform, chatID, text string) (botID, model, badge string, ok bool)
+	BoundChannel    chanbind.Resolver
+	Approvals       *toolapproval.Dispatcher
+	Questions       *userquestion.Dispatcher
 	// Optional endpoint overrides for tests and custom User-Agent.
 	APIBase     string
 	TokenBase   string

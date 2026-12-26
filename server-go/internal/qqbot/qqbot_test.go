@@ -711,3 +711,90 @@ func TestSettingsHotUpdateAndGatewayCache(t *testing.T) {
 		t.Fatalf("unexpected hot-updated settings: %+v", cur)
 	}
 }
+
+func TestGroupBotRoutingAndChanbindBotID(t *testing.T) {
+	db := openTestDB(t)
+	var mu sync.Mutex
+	var sentBodies []string
+	qqSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/app/getAppAccessToken" {
+			_, _ = w.Write([]byte(`{"access_token":"tok","expires_in":7200}`))
+			return
+		}
+		var raw json.RawMessage
+		_ = json.NewDecoder(r.Body).Decode(&raw)
+		mu.Lock()
+		sentBodies = append(sentBodies, string(raw))
+		mu.Unlock()
+		_, _ = w.Write([]byte(`{"id":"m1"}`))
+	}))
+	defer qqSrv.Close()
+
+	genReqCh := make(chan *jsonx.Object, 4)
+	almaWS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		for {
+			_, raw, err := conn.Read(r.Context())
+			if err != nil {
+				return
+			}
+			v, _ := jsonx.Parse(raw)
+			m, _ := jsonx.AsObject(v)
+			if m != nil && m.Val("type") == "generate_response" {
+				genReqCh <- sub(m, "data")
+			}
+		}
+	}))
+	defer almaWS.Close()
+
+	store := jsonx.NewObject()
+	store.Set("chat", obj("defaultModel", "p:default"))
+	store.Set("qqbot", obj("enabled", true, "appId", "1", "clientSecret", "s", "requireMention", true, "markdownSupport", true))
+
+	svc := New(Config{
+		DB:        func() *sql.DB { return db },
+		Settings:  func(context.Context) (*jsonx.Object, error) { return store, nil },
+		WSURL:     func() string { return "ws" + strings.TrimPrefix(almaWS.URL, "http") },
+		APIBase:   qqSrv.URL,
+		TokenBase: qqSrv.URL,
+		ResolveGroupBot: func(_ context.Context, platform, chatID, text string) (string, string, string, bool) {
+			if platform == "qqbot" && chatID == "group:g42" && strings.Contains(text, "designer") {
+				return "bot-design", "p:design", "[Designer]", true
+			}
+			return "", "", "", false
+		},
+	})
+	b := newBridge(svc, ReadSettings(store))
+	go b.wsLoop()
+	defer b.stop()
+	b.waitForSocket()
+
+	// Non-@ group message bypasses mention gate because ResolveGroupBot matched.
+	if err := b.handleMessage(&qqbotapi.MessageEvent{
+		EventType:   qqbotapi.EventGroupMessageCreate,
+		ID:          "grp-bot-1",
+		GroupOpenID: "g42",
+		Content:     "hey designer help me review this",
+		Author:      qqbotapi.Author{MemberOpenID: "u1"},
+	}); err != nil {
+		t.Fatalf("handleMessage failed: %v", err)
+	}
+	gen := <-genReqCh
+	if gen.Val("botId") != "bot-design" || gen.Val("model") != "p:design" {
+		t.Fatalf("expected group bot routing (bot-design / p:design), got %s", jsonx.MarshalString(gen))
+	}
+	tid := str(gen.Val("threadId"))
+	now := "2026-12-26T00:00:00.000Z"
+	_, _ = db.Exec(`INSERT INTO chat_messages (id, thread_id, message, timestamp, created_at, updated_at) VALUES ('a1', ?, '{"role":"assistant","parts":[{"type":"text","text":"Looks clean!"}]}', ?, ?, ?)`, tid, now, now, now)
+	b.complete(tid, "a1")
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(sentBodies) == 0 || !strings.Contains(sentBodies[len(sentBodies)-1], "[Designer]") {
+		t.Fatalf("expected [Designer] badge prefix in group reply, got %v", sentBodies)
+	}
+}

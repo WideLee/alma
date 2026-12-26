@@ -488,12 +488,12 @@ func (s *Server) listBotGroupTargets(ctx context.Context) []bots.GroupTargetView
 		}
 		rows.Close()
 	}
-	// 2. External channel group mappings (Telegram / Discord / Feishu / Lark / Weixin).
+	// 2. External channel group mappings (Telegram / Discord / Feishu / Lark / Weixin / QQBot).
 	if rows, err := db.QueryContext(ctx, `
 		SELECT platform, external_chat_id, COALESCE(t.title, external_chat_id), COALESCE(thread_id, '')
 		FROM channel_mappings m
 		LEFT JOIN chat_threads t ON t.id = m.thread_id
-		WHERE m.is_active = 1 AND m.platform IN ('telegram', 'discord', 'feishu', 'lark', 'weixin')
+		WHERE m.is_active = 1 AND m.platform IN ('telegram', 'discord', 'feishu', 'lark', 'weixin', 'qqbot')
 		ORDER BY m.updated_at DESC LIMIT 200`); err == nil {
 		seen := map[string]bool{}
 		for rows.Next() {
@@ -1563,7 +1563,7 @@ func (s *Server) boundChannel(ctx context.Context, platform, chatID string) (cha
 }
 
 // resolveExternalGroupBot checks whether any custom bot joined to an external
-// group chat (Telegram / Discord / Feishu / Lark / Weixin) should answer `text`.
+// group chat (Telegram / Discord / Feishu / Lark / Weixin / QQBot) should answer `text`.
 func (s *Server) resolveExternalGroupBot(ctx context.Context, platform, chatID, text string) (botID, model, badge string, ok bool) {
 	if s.Bots == nil || platform == "" || chatID == "" || strings.TrimSpace(text) == "" {
 		return "", "", "", false

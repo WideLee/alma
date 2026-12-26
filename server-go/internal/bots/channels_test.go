@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/yetone/alma/server-go/internal/chanbind"
@@ -209,5 +210,10 @@ func TestChannelBindingRoutes(t *testing.T) {
 	json.Unmarshal(rec.Body.Bytes(), &out)
 	if rec.Code != 200 || len(out.Channels) != 0 {
 		t.Fatalf("unbind %d %s", rec.Code, rec.Body.String())
+	}
+	// QQBot channel binding works end-to-end as well.
+	rec = do("POST", "/api/bots/"+mira.ID+"/channels", map[string]any{"platform": "qqbot", "chatId": "group:G1", "name": "QQ Dev"}, nil)
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"platform":"qqbot"`) {
+		t.Fatalf("qqbot bind %d %s", rec.Code, rec.Body.String())
 	}
 }

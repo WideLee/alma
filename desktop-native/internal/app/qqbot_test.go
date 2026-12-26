@@ -188,4 +188,7 @@ func TestQQBotCronPlatform(t *testing.T) {
 	if !a2ChannelAnchors["qqbot"] {
 		t.Error("no Settings anchor for qqbot")
 	}
+	if got := botPlatformLabel("qqbot"); got != "QQ Bot" {
+		t.Fatalf("botPlatformLabel(qqbot) = %q, want %q", got, "QQ Bot")
+	}
 }

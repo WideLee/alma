@@ -605,7 +605,7 @@ func (a *App) botsChannelSection(c *ui.Context, p *theme.Palette, st *botsSettin
 				}
 			})
 		} else if len(bot.Channels)+len(chats) == 0 {
-			d6Xs(c, p, T("settings.bots.noChannels", "No chats yet — message the Telegram, Discord, Feishu or WeChat bot first."))
+			d6Xs(c, p, T("settings.bots.noChannels", "No chats yet — message the Telegram, Discord, Feishu, WeChat or QQ Bot first."))
 		}
 		if !st.chanManualOpen {
 			ui.Row(c).Justify(ui.Start).Children(func() {
@@ -622,7 +622,7 @@ func (a *App) botsChannelSection(c *ui.Context, p *theme.Palette, st *botsSettin
 			}
 			ui.Column(c).Width(110).Children(func() {
 				opts := []selOpt{}
-				for _, pl := range []string{"telegram", "discord", "feishu", "lark", "weixin"} {
+				for _, pl := range []string{"telegram", "discord", "feishu", "lark", "weixin", "qqbot"} {
 					opts = append(opts, selOpt{value: pl, label: botPlatformLabel(pl)})
 				}
 				if v, ok := a.sw.sSelect(c, p, "chan-plat-"+bot.ID, plat, opts); ok {
@@ -709,13 +709,14 @@ func (a *App) botsGroupSection(c *ui.Context, p *theme.Palette, st *botsSettings
 		{value: "feishu", label: botPlatformLabel("feishu")},
 		{value: "lark", label: botPlatformLabel("lark")},
 		{value: "weixin", label: botPlatformLabel("weixin")},
+		{value: "qqbot", label: botPlatformLabel("qqbot")},
 	}
 
 	ui.Column(c.Key("bot-groups-"+bot.ID)).Margin(12, 0, 0, 0).Gap(8).Padding(10, 0, 0, 0).BorderWidth(1, 0, 0, 0).BorderColor(p.Border).Children(func() {
 		ui.Row(c).AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
 			ui.Column(c).Gap(2).Children(func() {
 				d6H3(c, p, T("settings.bots.groupChats", "Group Chats (Team Channels & External Groups)"))
-				d6Xs(c, p, T("settings.bots.groupChatsHint", "Let this bot join Alma Team channels or Telegram/Discord/Feishu/Lark/WeChat groups."))
+				d6Xs(c, p, T("settings.bots.groupChatsHint", "Let this bot join Alma Team channels or Telegram/Discord/Feishu/Lark/WeChat/QQ groups."))
 			})
 			ui.Column(c).Width(185).Shrink(0).Children(func() {
 				if v, ok := a.sw.sSelect(c, p, "grp-mode-"+bot.ID, st.groupMode, modeOpts); ok {
@@ -1176,6 +1177,8 @@ func botPlatformLabel(platform string) string {
 		return i18n.T("settings.bots.platform.lark", "Lark")
 	case "weixin":
 		return i18n.T("settings.bots.platform.weixin", "WeChat")
+	case "qqbot":
+		return i18n.T("settings.bots.platform.qqbot", "QQ Bot")
 	case "team":
 		return i18n.T("settings.bots.platform.team", "Team")
 	default:

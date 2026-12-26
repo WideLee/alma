@@ -115,7 +115,7 @@ func validateBinding(platform, chatID string) (string, string, error) {
 	platform = strings.ToLower(strings.TrimSpace(platform))
 	chatID = strings.TrimSpace(chatID)
 	if !chanbind.ValidPlatform(platform) {
-		return "", "", berr(400, "platform must be one of telegram, discord, feishu, lark, weixin")
+		return "", "", berr(400, "platform must be one of telegram, discord, feishu, lark, weixin, qqbot")
 	}
 	if chatID == "" {
 		return "", "", berr(400, "chatId is required")

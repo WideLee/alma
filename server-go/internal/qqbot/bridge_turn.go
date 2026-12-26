@@ -23,6 +23,7 @@ type turn struct {
 	msgID        string
 	startedAt    time.Time
 	assistantID  string
+	botBadge     string
 	countedText  map[string]string
 	stream       *qqbotapi.StreamSession
 	streamOpened bool
@@ -48,13 +49,30 @@ func (b *bridge) dispatch(ev *qqbotapi.MessageEvent, chatID, text string, images
 		cancel()
 	}
 
-	threadID, boundModel, err := b.resolveThread(ev, chatID, defaultModel, workspaceID)
+	threadID, boundBotID, boundModel, err := b.resolveThread(ev, chatID, defaultModel, workspaceID)
 	if err != nil {
 		return err
 	}
+	botID := boundBotID
+	botBadge := ""
+	effectiveModel := boundModel
+	if boundBotID == "" && ev.IsGroup() && b.s.cfg.ResolveGroupBot != nil {
+		if routing := strings.TrimSpace(ev.CleanContent()); routing != "" && !strings.HasPrefix(routing, "/") {
+			rctx, rcancel := b.opCtx()
+			gBotID, gModel, badge, ok := b.s.cfg.ResolveGroupBot(rctx, Platform, chatID, routing)
+			rcancel()
+			if ok && gBotID != "" {
+				botID = gBotID
+				botBadge = badge
+				if gModel != "" {
+					effectiveModel = gModel
+				}
+			}
+		}
+	}
 	var bm any
-	if boundModel != "" {
-		bm = boundModel
+	if effectiveModel != "" {
+		bm = effectiveModel
 	}
 	model := or(bm, own, b.threadModel(threadID), defaultModel)
 	if !jsonx.Truthy(model) {
@@ -89,12 +107,16 @@ func (b *bridge) dispatch(ev *qqbotapi.MessageEvent, chatID, text string, images
 	b.mu.Lock()
 	if b.pending[threadID] != nil {
 		b.mu.Unlock()
-		return b.wsSend("steer_generation", obj(
+		steerData := obj(
 			"threadId", threadID,
 			"model", model,
 			"userMessage", userMessage,
 			"source", Platform,
-		))
+		)
+		if botID != "" {
+			steerData.Set("botId", botID)
+		}
+		return b.wsSend("steer_generation", steerData)
 	}
 	t := &turn{
 		threadID:    threadID,
@@ -103,6 +125,7 @@ func (b *bridge) dispatch(ev *qqbotapi.MessageEvent, chatID, text string, images
 		target:      ev.Target(),
 		msgID:       ev.ID,
 		startedAt:   b.s.cfg.Now(),
+		botBadge:    botBadge,
 		countedText: map[string]string{},
 	}
 	if !ev.IsGroup() && curSet.Streaming {
@@ -113,13 +136,17 @@ func (b *bridge) dispatch(ev *qqbotapi.MessageEvent, chatID, text string, images
 	b.pending[threadID] = t
 	b.mu.Unlock()
 
-	return b.wsSend("generate_response", obj(
+	genData := obj(
 		"threadId", threadID,
 		"model", model,
 		"userMessage", userMessage,
 		"ephemeralContext", Ephemeral(chatID, ev.IsGroup()),
 		"source", Platform,
-	))
+	)
+	if botID != "" {
+		genData.Set("botId", botID)
+	}
+	return b.wsSend("generate_response", genData)
 }
 
 // Ephemeral injects channel context into the turn prompt.
@@ -545,6 +572,9 @@ func (b *bridge) complete(threadID, assistantMessageID string) {
 	}
 
 	if text != "" {
+		if t.botBadge != "" && !strings.HasPrefix(strings.TrimSpace(text), t.botBadge) {
+			text = t.botBadge + "\n" + text
+		}
 		b.replyStatic(t.target, t.msgID, text, nil)
 	}
 	b.sendFiles(t.target, t.msgID, files)

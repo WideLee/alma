@@ -310,7 +310,19 @@ func (b *bridge) passesMentionGate(ev *qqbotapi.MessageEvent) bool {
 	}
 	gid := ev.GroupOpenID
 	prefixed := qqbotapi.FormatChatID(qqbotapi.ScopeGroup, gid)
-	return slices.Contains(set.NoMentionChatIDs, gid) || slices.Contains(set.NoMentionChatIDs, prefixed)
+	if slices.Contains(set.NoMentionChatIDs, gid) || slices.Contains(set.NoMentionChatIDs, prefixed) {
+		return true
+	}
+	// Also allow when a joined multi-bot persona matches this non-command group message.
+	if text := strings.TrimSpace(ev.CleanContent()); text != "" && !strings.HasPrefix(text, "/") && b.s.cfg.ResolveGroupBot != nil {
+		rctx, rcancel := b.opCtx()
+		_, _, _, ok := b.s.cfg.ResolveGroupBot(rctx, Platform, ev.ChatID(), text)
+		rcancel()
+		if ok {
+			return true
+		}
+	}
+	return false
 }
 
 func (b *bridge) handleMessage(ev *qqbotapi.MessageEvent) error {
@@ -476,10 +488,10 @@ func (b *bridge) opCtx() (context.Context, context.CancelFunc) {
 	return context.WithTimeout(b.ctx, 10*time.Second)
 }
 
-func (b *bridge) resolveThread(ev *qqbotapi.MessageEvent, chatID string, defaultModel, workspaceID any) (threadID string, boundModel string, err error) {
+func (b *bridge) resolveThread(ev *qqbotapi.MessageEvent, chatID string, defaultModel, workspaceID any) (threadID string, boundBotID string, boundModel string, err error) {
 	db, err := b.db()
 	if err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
 	ctx, cancel := b.opCtx()
 	defer cancel()
@@ -489,7 +501,7 @@ func (b *bridge) resolveThread(ev *qqbotapi.MessageEvent, chatID string, default
 		if binding, ok := b.s.cfg.BoundChannel(ctx, Platform, chatID); ok && binding.ThreadID != "" {
 			tid, rerr := chanbind.Route(ctx, db, Platform, chatID, ev.SenderID(), binding)
 			if rerr == nil {
-				return tid, binding.Model, nil
+				return tid, binding.BotID, binding.Model, nil
 			}
 			b.logf("chanbind route failed: %v", rerr)
 		}
@@ -501,10 +513,10 @@ func (b *bridge) resolveThread(ev *qqbotapi.MessageEvent, chatID string, default
 		Platform, chatID,
 	).Scan(&threadID)
 	if err == nil {
-		return threadID, "", nil
+		return threadID, "", "", nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
-		return "", "", err
+		return "", "", "", err
 	}
 
 	// Create a new thread & mapping.
@@ -516,7 +528,7 @@ func (b *bridge) resolveThread(ev *qqbotapi.MessageEvent, chatID string, default
 	}
 	threadID, err = chanops.CreateThread(ctx, db, "QQ · "+name, defaultModel, workspaceID, nil)
 	if err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
 	now := b.s.cfg.Now().UTC().Format("2006-01-02T15:04:05.000Z")
 	if _, err := db.ExecContext(ctx,
@@ -524,9 +536,9 @@ func (b *bridge) resolveThread(ev *qqbotapi.MessageEvent, chatID string, default
 		randomUUID(), Platform, chatID, ev.SenderID(), threadID, now, now,
 	); err != nil {
 		_, _ = db.ExecContext(ctx, `DELETE FROM chat_threads WHERE id = ?`, threadID)
-		return "", "", err
+		return "", "", "", err
 	}
-	return threadID, "", nil
+	return threadID, "", "", nil
 }
 
 func setBoundedMap(m map[string]string, order *[]string, k, v string, max int) {

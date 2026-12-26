@@ -1921,10 +1921,11 @@ func New(cfg Config) *Server {
 		WSURL:        func() string { return "ws://127.0.0.1:" + strconv.Itoa(cfg.PublicPort) + "/ws/threads" },
 		HTTP:         func() *http.Client { return providers.GlobalClient(s.DB) },
 		UserAgent:    qqUA,
-		Logf:         log.Printf,
-		BoundChannel: s.boundChannel,
-		Approvals:    s.Approvals,
-		Questions:    s.Questions,
+		Logf:            log.Printf,
+		ResolveGroupBot: s.resolveExternalGroupBot,
+		BoundChannel:    s.boundChannel,
+		Approvals:       s.Approvals,
+		Questions:       s.Questions,
 	})
 	s.QQBot.Register(r)
 	(&chatsend.Service{DB: s.DB, Send: s.Bridge.ChatSend, NodeUp: func() bool { return s.Child.Addr() != "" }, Weixin: s.chatSendWeixin, Feishu: s.chatSendFeishu, Discord: s.chatSendDiscord, Telegram: s.chatSendTelegram, Dingtalk: s.Dingtalk.ChatSend, QQBot: s.QQBot.ChatSend, Plugin: s.pluginChatPush}).Register(r) // B93
