@@ -224,7 +224,7 @@ func TestText(t *testing.T) {
 		{"/api/chat/12/send-text", `{}`, "text required"},
 		{"/api/chat/12/send-text", `{"text":"  \n"}`, "text required"},
 		{"/api/chat/12/send-text", `{"text":5}`, "text required"},
-		{"/api/chat/12/send-text", `{"text":"hi","platform":"slack"}`, "Unknown platform: use telegram, discord, feishu, lark, weixin, dingtalk or a plugin's channel (plugin:<plugin>:<channel>)"},
+		{"/api/chat/12/send-text", `{"text":"hi","platform":"slack"}`, "Unknown platform: use telegram, discord, feishu, lark, weixin, dingtalk, qqbot or a plugin's channel (plugin:<plugin>:<channel>)"},
 		{"/api/chat/abc/send-text", `{"text":"hi"}`, "Invalid chatId"},
 		{"/api/chat/abc/send-text", `{"text":"hi","platform":"telegram"}`, "Invalid chatId"},
 	} {
@@ -309,5 +309,47 @@ func TestI960Dingtalk(t *testing.T) {
 	}
 	if dingReqs[1] != `{"platform":"dingtalk","kind":"photo","chatId":"cidAbc==","filePath":"/a.png","caption":"c"}` {
 		t.Errorf("photo req %s", dingReqs[1])
+	}
+}
+
+func TestQQBotChatSend(t *testing.T) {
+	db := routetest.DB(t, schema)
+	if got := Platform(context.Background(), db, "c2c:user123"); got != "qqbot" {
+		t.Errorf("c2c platform %s", got)
+	}
+	if got := Platform(context.Background(), db, "group:grp456"); got != "qqbot" {
+		t.Errorf("group platform %s", got)
+	}
+	var nodeReqs, qqReqs []string
+	mk := func(qq func(context.Context, *jsonx.Object) (*jsonx.Object, bool)) *router.Registry {
+		reg := router.New("")
+		(&Service{
+			DB: func() *sql.DB { return db },
+			Send: func(_ context.Context, req *jsonx.Object) (*jsonx.Object, error) {
+				nodeReqs = append(nodeReqs, jsonx.MarshalString(req))
+				return jsonx.NewObject(), nil
+			},
+			NodeUp: func() bool { return true },
+			QQBot:  qq,
+		}).Register(reg)
+		return reg
+	}
+	reg := mk(nil)
+	if o := routetest.Obj(t, reg, http.MethodPost, "/api/chat/c2c:user123/send-text", `{"text":"hi"}`, 400); o.Val("error") != "QQBot not active" {
+		t.Errorf("inactive %v", o.Val("error"))
+	}
+	reg = mk(func(_ context.Context, req *jsonx.Object) (*jsonx.Object, bool) {
+		qqReqs = append(qqReqs, jsonx.MarshalString(req))
+		o := jsonx.NewObject()
+		o.Set("sent", true)
+		return o, true
+	})
+	routetest.Obj(t, reg, http.MethodPost, "/api/chat/c2c:user123/send-text", `{"text":"hi","platform":"qqbot"}`, 200)
+	routetest.Obj(t, reg, http.MethodPost, "/api/chat/group:grp456/send-photo", `{"filePath":"/a.png","caption":"c"}`, 200)
+	if len(nodeReqs) != 0 || len(qqReqs) != 2 {
+		t.Fatalf("node %v qq %v", nodeReqs, qqReqs)
+	}
+	if qqReqs[1] != `{"platform":"qqbot","kind":"photo","chatId":"group:grp456","filePath":"/a.png","caption":"c"}` {
+		t.Errorf("photo req %s", qqReqs[1])
 	}
 }

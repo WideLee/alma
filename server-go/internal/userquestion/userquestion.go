@@ -420,9 +420,16 @@ func (d *Dispatcher) CancelThread(threadID string) {
 }
 
 // NonInteractiveFromDB is isNonInteractiveThread over the database: a cron
-// thread, or one mapped to a Telegram, Discord, Feishu or Lark chat. A read
-// that fails answers false, as Node's catch does.
+// thread, or one mapped to a non-interactive channel chat. A read that fails
+// answers false, as Node's catch does.
 func NonInteractiveFromDB(db func() *sql.DB) func(string) bool {
+	return NonInteractiveFromDBWithInteractive(db, nil)
+}
+
+// NonInteractiveFromDBWithInteractive behaves like NonInteractiveFromDB but
+// lets a channel (e.g. "qqbot" with Inline Keyboard questions) opt into
+// interactive prompts when interactive(platform) returns true.
+func NonInteractiveFromDBWithInteractive(db func() *sql.DB, interactive func(platform string) bool) func(string) bool {
 	return func(threadID string) bool {
 		h := db()
 		if h == nil {
@@ -447,6 +454,9 @@ func NonInteractiveFromDB(db func() *sql.DB) func(string) bool {
 		var platform sql.NullString
 		if err := h.QueryRow(`SELECT platform FROM channel_mappings WHERE thread_id = ? AND COALESCE(attached, 0) = 0 LIMIT 1`, threadID).Scan(&platform); err != nil {
 			return false
+		}
+		if platform.String == "qqbot" {
+			return interactive == nil || !interactive("qqbot")
 		}
 		switch platform.String {
 		case "telegram", "discord", "feishu", "lark", "dingtalk":

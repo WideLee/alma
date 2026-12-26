@@ -928,3 +928,25 @@ func TestStreamReplaysPendingOnConnect(t *testing.T) {
 	}
 	wait(t, c3)
 }
+
+func TestQQBotInteractiveApprovalGate(t *testing.T) {
+	in := InputFrom(obj(t, `{"source":"bash","threadId":"t1","metadata":{"source":"qqbot","command":"echo hi"}}`))
+	if !skipsForChannelSource(in, nil) {
+		t.Fatal("nil interactive callback should skip qqbot")
+	}
+	if !skipsForChannelSource(in, func(string) bool { return false }) {
+		t.Fatal("disabled interactive callback should skip qqbot")
+	}
+	if skipsForChannelSource(in, func(p string) bool { return p == "qqbot" }) {
+		t.Fatal("enabled interactive callback must not skip qqbot")
+	}
+	if !channelPlatform("qqbot", nil) {
+		t.Fatal("nil interactive callback should treat qqbot as skip platform")
+	}
+	if channelPlatform("qqbot", func(p string) bool { return p == "qqbot" }) {
+		t.Fatal("enabled interactive callback must not treat qqbot as skip platform")
+	}
+	if !channelPlatform("dingtalk", func(p string) bool { return p == "qqbot" }) {
+		t.Fatal("other platforms must still skip")
+	}
+}

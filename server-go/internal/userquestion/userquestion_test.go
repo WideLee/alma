@@ -2,6 +2,7 @@ package userquestion
 
 import (
 	"context"
+	"database/sql"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/yetone/alma/server-go/internal/jsonx"
+	"github.com/yetone/alma/server-go/internal/routetest"
 )
 
 func obj(t *testing.T, s string) *jsonx.Object {
@@ -335,4 +337,23 @@ func TestStreamReplaysPendingOnConnect(t *testing.T) {
 		t.Fatal("respond refused")
 	}
 	<-c3
+}
+
+func TestQQBotInteractiveQuestionGate(t *testing.T) {
+	db := routetest.DB(t, `
+		CREATE TABLE chat_threads (id TEXT PRIMARY KEY, title TEXT, metadata TEXT);
+		CREATE TABLE channel_mappings (thread_id TEXT, platform TEXT, attached INTEGER);
+		INSERT INTO chat_threads VALUES ('t-qq', 'QQ', '{}');
+		INSERT INTO channel_mappings VALUES ('t-qq', 'qqbot', 0);
+	`)
+	dbf := func() *sql.DB { return db }
+	if !NonInteractiveFromDB(dbf)("t-qq") {
+		t.Fatal("default NonInteractiveFromDB should treat qqbot as non-interactive")
+	}
+	if !NonInteractiveFromDBWithInteractive(dbf, func(string) bool { return false })("t-qq") {
+		t.Fatal("disabled interactive callback should treat qqbot as non-interactive")
+	}
+	if NonInteractiveFromDBWithInteractive(dbf, func(p string) bool { return p == "qqbot" })("t-qq") {
+		t.Fatal("enabled interactive callback must treat qqbot as interactive")
+	}
 }

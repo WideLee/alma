@@ -129,6 +129,7 @@ import (
 	"github.com/yetone/alma/server-go/internal/proxy"
 	"github.com/yetone/alma/server-go/internal/ptchost"
 	"github.com/yetone/alma/server-go/internal/ptcstats"
+	"github.com/yetone/alma/server-go/internal/qqbot"
 	"github.com/yetone/alma/server-go/internal/raftbridge"
 	"github.com/yetone/alma/server-go/internal/rearview"
 	"github.com/yetone/alma/server-go/internal/refs"
@@ -261,6 +262,7 @@ type Server struct {
 	Raft          *raftbridge.Service             // the raft.build agent's RaftBridge (G284), unless ALMA_NODE_RAFT_BOT=1
 	PluginChats   *pluginchannels.Service         // chats that plugins carry in (#382)
 	Dingtalk      *dingtalk.Service               // the DingTalk robot (yetone/alma-releases#960): Go's alone
+	QQBot         *qqbot.Service                  // the QQ Bot (pure Go qqbotapi SDK): Go's alone
 	Crystal       *crystal.Service                // 结晶 routes and turn-end extractor (B21)
 	Briefs        *threadbriefs.Service           // the brief pipeline (B85)
 	Activity      *activity.Service               // the activity-recorder routes (B34, B87a)
@@ -704,7 +706,12 @@ func New(cfg Config) *Server {
 	// The AskUserQuestion dispatcher: every turn's question cards, the
 	// handoff routes and their WebSocket.
 	if r.Enabled(userquestion.Group) {
-		q := &userquestion.Dispatcher{NonInteractive: userquestion.NonInteractiveFromDB(s.DB), ShownThread: s.shownThread}
+		q := &userquestion.Dispatcher{
+			NonInteractive: userquestion.NonInteractiveFromDBWithInteractive(s.DB, func(p string) bool {
+				return p == qqbot.Platform && s.QQBot != nil && s.QQBot.InteractiveEnabled()
+			}),
+			ShownThread: s.shownThread,
+		}
 		// The phone push for a card (firePhoneQuestionNotification); like
 		// Node's, this subscriber is always there.
 		q.Subscribe(func(ev []byte) {
@@ -717,7 +724,15 @@ func New(cfg Config) *Server {
 	// handoff routes and their WebSocket. ALMA_NODE_TOOL_APPROVAL=1 leaves
 	// them to Node.
 	if toolapproval.Enabled(r.Enabled(toolapproval.Group)) {
-		s.Approvals = &toolapproval.Dispatcher{DB: s.DB, Phones: s.phonesPaired, Notify: s.pushApproval, ShownThread: s.shownThread}
+		s.Approvals = &toolapproval.Dispatcher{
+			DB:          s.DB,
+			Phones:      s.phonesPaired,
+			Notify:      s.pushApproval,
+			ShownThread: s.shownThread,
+			InteractiveChannel: func(p string) bool {
+				return p == qqbot.Platform && s.QQBot != nil && s.QQBot.InteractiveEnabled()
+			},
+		}
 		if q := s.Questions; q != nil {
 			s.Approvals.OtherWaits = func(threadID string) bool {
 				waiting, _ := q.WaitState(threadID)
@@ -1887,7 +1902,27 @@ func New(cfg Config) *Server {
 			s.Dingtalk.SettingsWritten(previous, current)
 		}
 	}
-	(&chatsend.Service{DB: s.DB, Send: s.Bridge.ChatSend, NodeUp: func() bool { return s.Child.Addr() != "" }, Weixin: s.chatSendWeixin, Feishu: s.chatSendFeishu, Discord: s.chatSendDiscord, Telegram: s.chatSendTelegram, Dingtalk: s.Dingtalk.ChatSend, Plugin: s.pluginChatPush}).Register(r) // B93
+	s.QQBot = qqbot.New(qqbot.Config{
+		DB:       s.DB,
+		Settings: s.Settings.Stored,
+		SaveSettings: func(ctx context.Context, patch func(*jsonx.Object) error) error {
+			saved, err := s.Settings.Mutate(ctx, patch)
+			if err != nil {
+				return err
+			}
+			s.Settings.Broadcast("settings_updated", saved)
+			return nil
+		},
+		DataDir:      s.cfg.DataDir,
+		WSURL:        func() string { return "ws://127.0.0.1:" + strconv.Itoa(cfg.PublicPort) + "/ws/threads" },
+		HTTP:         func() *http.Client { return providers.GlobalClient(s.DB) },
+		Logf:         log.Printf,
+		BoundChannel: s.boundChannel,
+		Approvals:    s.Approvals,
+		Questions:    s.Questions,
+	})
+	s.QQBot.Register(r)
+	(&chatsend.Service{DB: s.DB, Send: s.Bridge.ChatSend, NodeUp: func() bool { return s.Child.Addr() != "" }, Weixin: s.chatSendWeixin, Feishu: s.chatSendFeishu, Discord: s.chatSendDiscord, Telegram: s.chatSendTelegram, Dingtalk: s.Dingtalk.ChatSend, QQBot: s.QQBot.ChatSend, Plugin: s.pluginChatPush}).Register(r) // B93
 	// G23: an idle lazy Node holds no send_voice callback (it runs no turn), so
 	// its op would answer {}; kill switch ALMA_NODE_GEN_LAZY_VOICESEND=1.
 	(&voicesend.Service{DB: s.DB, Pending: s.pendingSendVoice, NodeUp: func() bool { return s.Child.Addr() != "" || s.idleFor("VOICESEND") }}).Register(r) // B97
@@ -2115,6 +2150,16 @@ func New(cfg Config) *Server {
 				prev(previous, current)
 			}
 			s.Raft.SettingsWritten(previous, current)
+		}
+	}
+	// Chained after FeishuBrain's direct assignment so it is never clobbered.
+	if s.QQBot != nil {
+		prev := s.Settings.AfterWrite
+		s.Settings.AfterWrite = func(previous, current *jsonx.Object) {
+			if prev != nil {
+				prev(previous, current)
+			}
+			s.QQBot.SettingsWritten(previous, current)
 		}
 	}
 	wx := &weixin.Service{DataDir: s.cfg.DataDir, Node: s.Bridge.Weixin, NodeUp: nodeUp}
@@ -2380,6 +2425,7 @@ func New(cfg Config) *Server {
 				ops.Weixin = s.WeixinBrain.CronSend
 			}
 			ops.Dingtalk = s.Dingtalk.CronSend // #960: Go's alone
+			ops.QQBot = s.QQBot.CronSend // Go's alone
 			ops.Plugin = func(ctx context.Context, channel, chat, text string) error {
 				return s.pluginChatPush(ctx, channel, chat, text, nil)
 			}
@@ -2956,6 +3002,11 @@ func (s *Server) Run(ctx context.Context) error {
 			s.Dingtalk.Boot()
 		}
 	}()
+	go func() { // QQ Bot, when it is set up
+		if s.goReady(ctx) == nil {
+			s.QQBot.Boot()
+		}
+	}()
 	if s.raftGo() {
 		go func() { // G284: the boot's initializeRaftBot
 			if s.goReady(ctx) == nil {
@@ -3128,6 +3179,9 @@ func (s *Server) stopServices(budget time.Duration) {
 	}
 	if s.Dingtalk != nil {
 		stop("dingtalk", s.Dingtalk.Close)
+	}
+	if s.QQBot != nil {
+		stop("qqbot", s.QQBot.Close)
 	}
 	if s.Chrome != nil {
 		stop("chrome", s.Chrome.Close)

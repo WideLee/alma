@@ -1,0 +1,621 @@
+package qqbot
+
+import (
+	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"database/sql"
+	"encoding/base64"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/yetone/alma/server-go/internal/chanbind"
+	"github.com/yetone/alma/server-go/internal/jsonx"
+	"github.com/yetone/alma/server-go/internal/qqbotapi"
+	"github.com/yetone/alma/server-go/internal/toolapproval"
+	"github.com/yetone/alma/server-go/internal/userquestion"
+	_ "github.com/ncruces/go-sqlite3/driver"
+)
+
+func openTestDB(t *testing.T) *sql.DB {
+	t.Helper()
+	db, err := sql.Open("sqlite3", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	stmts := []string{
+		`CREATE TABLE workspaces (id TEXT PRIMARY KEY, path TEXT NOT NULL, name TEXT NOT NULL, is_temporary INTEGER NOT NULL DEFAULT 0, show_in_list INTEGER NOT NULL DEFAULT 1, is_session INTEGER NOT NULL DEFAULT 0, is_worktree INTEGER NOT NULL DEFAULT 0, auto_worktree INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`,
+		`CREATE TABLE chat_threads (id TEXT PRIMARY KEY, title TEXT, model TEXT, tools TEXT, tools_compact_view TEXT, prompt_app_id TEXT, workspace_id TEXT, artifact_workspace_id TEXT, is_generating INTEGER DEFAULT 0, is_favorited INTEGER DEFAULT 0, is_favorite_pinned INTEGER DEFAULT 0, favorite_pinned_order INTEGER, sidebar_pin_slot INTEGER, is_incognito INTEGER DEFAULT 0, enable_artifacts INTEGER DEFAULT 0, parent_thread_id TEXT, reasoning_effort TEXT DEFAULT 'medium', fast_mode TEXT, skill_ids TEXT, metadata TEXT DEFAULT '{}', created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`,
+		`CREATE TABLE chat_messages (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, message TEXT NOT NULL, parent_id TEXT, slot_id TEXT, depth INTEGER DEFAULT 0, parent_tool_call_id TEXT, timestamp TEXT NOT NULL, metadata TEXT DEFAULT '{}', created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`,
+		`CREATE TABLE channel_mappings (id TEXT PRIMARY KEY, platform TEXT NOT NULL, external_chat_id TEXT NOT NULL, external_user_id TEXT NOT NULL, thread_id TEXT NOT NULL, is_active INTEGER DEFAULT 1, attached INTEGER DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`,
+	}
+	for _, s := range stmts {
+		if _, err := db.Exec(s); err != nil {
+			t.Fatalf("exec schema: %v", err)
+		}
+	}
+	return db
+}
+
+func encryptTestSecret(t *testing.T, plain, keyB64 string) string {
+	t.Helper()
+	key, _ := base64.StdEncoding.DecodeString(keyB64)
+	block, _ := aes.NewCipher(key)
+	gcm, _ := cipher.NewGCM(block)
+	nonce := []byte("0123456789ab")
+	return base64.StdEncoding.EncodeToString(append(nonce, gcm.Seal(nil, nonce, []byte(plain), nil)...))
+}
+
+func TestQRConnectAutoSaveAndAllowlist(t *testing.T) {
+	var savedKey string
+	var pollCount int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/lite/create_bind_task":
+			var body map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			savedKey = body["key"]
+			_, _ = w.Write([]byte(`{"retcode":0,"data":{"task_id":"tk1"}}`))
+		case "/lite/poll_bind_result":
+			pollCount++
+			if pollCount == 1 {
+				_, _ = w.Write([]byte(`{"retcode":0,"data":{"status":1}}`))
+				return
+			}
+			enc := encryptTestSecret(t, "secret-xyz", savedKey)
+			_, _ = w.Write([]byte(`{"retcode":0,"data":{"status":2,"bot_appid":"998877","bot_encrypt_secret":"` + enc + `","user_openid":"OWNER1"}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	var storeMu sync.Mutex
+	store := jsonx.NewObject()
+	store.Set("qqbot", obj("allowlistOnly", true, "allowedUserIds", []any{}))
+
+	svc := New(Config{
+		Settings: func(context.Context) (*jsonx.Object, error) {
+			storeMu.Lock()
+			raw := jsonx.MarshalString(store)
+			storeMu.Unlock()
+			v, _ := jsonx.Parse([]byte(raw))
+			o, _ := jsonx.AsObject(v)
+			return o, nil
+		},
+		SaveSettings: func(_ context.Context, patch func(*jsonx.Object) error) error {
+			storeMu.Lock()
+			defer storeMu.Unlock()
+			return patch(store)
+		},
+		ConnectBase: srv.URL,
+		APIBase:     srv.URL,
+		TokenBase:   srv.URL,
+		QRPoll:      20 * time.Millisecond,
+	})
+	defer svc.Close()
+
+	st, err := svc.StartQR(context.Background())
+	if err != nil {
+		t.Fatalf("StartQR failed: %v", err)
+	}
+	if st.Val("phase") != "waiting" || !strings.Contains(str(st.Val("connectUrl")), "source=alma") || !strings.HasPrefix(str(st.Val("qrDataUrl")), "data:image/png;base64,") {
+		t.Fatalf("unexpected initial qr state: %+v", st)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if svc.QRState().Val("phase") == "completed" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if svc.QRState().Val("phase") != "completed" {
+		t.Fatalf("QR bind did not complete: %+v", svc.QRState())
+	}
+	saved := ReadSettings(store)
+	if !saved.Enabled || saved.AppID != "998877" || saved.ClientSecret != "secret-xyz" {
+		t.Fatalf("unexpected saved settings: %+v", saved)
+	}
+	if len(saved.AllowedUserIDs) != 1 || saved.AllowedUserIDs[0] != "OWNER1" {
+		t.Fatalf("expected owner openid auto-allowlisted, got %+v", saved.AllowedUserIDs)
+	}
+}
+
+func TestBridgeC2CStreamVoiceGroupAndCommands(t *testing.T) {
+	db := openTestDB(t)
+	dataDir := t.TempDir()
+	voicePath := filepath.Join(dataDir, "reply.mp3")
+	if err := os.WriteFile(voicePath, []byte("mp3-data"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var sentMsgs []map[string]any
+	var uploadedFiles []map[string]any
+	var wsURL string
+
+	qqSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/app/getAppAccessToken":
+			_, _ = w.Write([]byte(`{"access_token":"tok","expires_in":7200}`))
+		case r.URL.Path == "/gateway":
+			_, _ = w.Write([]byte(`{"url":"` + wsURL + `"}`))
+		case strings.HasSuffix(r.URL.Path, "/files"):
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			uploadedFiles = append(uploadedFiles, body)
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"file_uuid":"fu1","file_info":"fi-mp3","ttl":3600}`))
+		case strings.HasSuffix(r.URL.Path, "/messages"):
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			sentMsgs = append(sentMsgs, body)
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"id":"qq-msg-1","ext_info":{"ref_idx":"ref-1"}}`))
+		case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/interactions/"):
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer qqSrv.Close()
+
+	// Seed a desktop thread for /continue testing.
+	now := "2026-12-26T00:00:00.000Z"
+	_, _ = db.Exec(`INSERT INTO chat_threads (id, title, model, created_at, updated_at) VALUES ('desk-1', 'Desktop Chat', 'p:m', ?, ?)`, now, now)
+	_, _ = db.Exec(`INSERT INTO chat_messages (id, thread_id, message, timestamp, created_at, updated_at) VALUES ('dm-1', 'desk-1', '{"role":"user","parts":[{"type":"text","text":"hi"}]}', ?, ?, ?)`, now, now, now)
+
+	// Mock Alma /ws/threads server.
+	var almaWSConn *websocket.Conn
+	var almaWSMu sync.Mutex
+	genReqCh := make(chan *jsonx.Object, 10)
+	almaWS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		almaWSMu.Lock()
+		almaWSConn = conn
+		almaWSMu.Unlock()
+		defer conn.CloseNow()
+		for {
+			_, raw, err := conn.Read(r.Context())
+			if err != nil {
+				return
+			}
+			v, _ := jsonx.Parse(raw)
+			m, _ := jsonx.AsObject(v)
+			if m != nil && m.Val("type") == "generate_response" {
+				genReqCh <- sub(m, "data")
+			}
+		}
+	}))
+	defer almaWS.Close()
+	wsURL = "ws" + strings.TrimPrefix(almaWS.URL, "http") + "/gateway-ws" // unused directly
+	almaWSURL := "ws" + strings.TrimPrefix(almaWS.URL, "http")
+
+	store := jsonx.NewObject()
+	store.Set("chat", obj("defaultModel", "openai:gpt-4o"))
+	store.Set("qqbot", obj(
+		"enabled", true,
+		"appId", "123",
+		"clientSecret", "sec",
+		"streaming", true,
+		"markdownSupport", true,
+		"requireMention", true,
+		"interactiveApproval", true,
+		"allowlistOnly", true,
+		"allowedUserIds", []any{"u1"},
+		"allowedChatIds", []any{"g1"},
+		"noMentionChatIds", []any{},
+	))
+
+	approvals := &toolapproval.Dispatcher{DB: func() *sql.DB { return db }}
+	questions := &userquestion.Dispatcher{}
+
+	svc := New(Config{
+		DB:           func() *sql.DB { return db },
+		Settings:     func(context.Context) (*jsonx.Object, error) { return store, nil },
+		DataDir:      dataDir,
+		WSURL:        func() string { return almaWSURL },
+		APIBase:      qqSrv.URL,
+		TokenBase:    qqSrv.URL,
+		Approvals:    approvals,
+		Questions:    questions,
+		BoundChannel: func(context.Context, string, string) (chanbind.Binding, bool) { return chanbind.Binding{}, false },
+	})
+
+	b := newBridge(svc, ReadSettings(store))
+	b.mu.Lock()
+	b.running = true
+	b.mu.Unlock()
+	b.subscribeInteractions()
+	go b.wsLoop()
+	go b.inboxLoop()
+	go b.clickLoop()
+	defer b.stop()
+	b.waitForSocket()
+
+	// 1. Blocked non-allowlisted user recorded for 1-click UI chip.
+	_ = b.handleMessage(&qqbotapi.MessageEvent{
+		EventType: qqbotapi.EventC2CMessageCreate,
+		ID:        "blocked-1",
+		Content:   "who am i",
+		Author:    qqbotapi.Author{UserOpenID: "stranger"},
+	})
+	if len(svc.blockedList()) != 1 {
+		t.Fatalf("expected 1 blocked entry, got %d", len(svc.blockedList()))
+	}
+
+	// 2. Non-@ group message dropped by mention gate.
+	_ = b.handleMessage(&qqbotapi.MessageEvent{
+		EventType:   qqbotapi.EventGroupMessageCreate,
+		ID:          "grp-skip",
+		Content:     "chatter",
+		GroupOpenID: "g1",
+		Author:      qqbotapi.Author{MemberOpenID: "u1"},
+	})
+	select {
+	case <-genReqCh:
+		t.Fatalf("expected non-@ group message to be dropped")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	// 3. C2C message with voice asr_refer_text triggers generate_response with prefixed c2c: chatId.
+	_ = b.handleMessage(&qqbotapi.MessageEvent{
+		EventType: qqbotapi.EventC2CMessageCreate,
+		ID:        "in-1",
+		Content:   "",
+		Author:    qqbotapi.Author{UserOpenID: "u1"},
+		Attachments: []qqbotapi.Attachment{
+			{ContentType: "audio/silk", ASRReferText: "帮我生成语音"},
+		},
+	})
+	gen := <-genReqCh
+	tid := str(gen.Val("threadId"))
+	um := sub(gen, "userMessage")
+	if !strings.Contains(jsonx.MarshalString(um), "[语音]: 帮我生成语音") {
+		t.Fatalf("expected asr_refer_text in userMessage: %s", jsonx.MarshalString(um))
+	}
+	if !strings.Contains(str(gen.Val("ephemeralContext")), "c2c:u1") {
+		t.Fatalf("expected c2c:u1 in ephemeralContext")
+	}
+
+	// 4. Test incremental stream: message_added + message_delta + generation_completed with local .mp3 voice file.
+	finalText := "好的！\n" + voicePath
+	assistantJSON, _ := json.Marshal(map[string]any{
+		"role":  "assistant",
+		"parts": []map[string]any{{"type": "text", "text": finalText}},
+	})
+	_, _ = db.Exec(`INSERT INTO chat_messages (id, thread_id, message, timestamp, created_at, updated_at) VALUES ('asst-1', ?, ?, ?, ?, ?)`, tid, string(assistantJSON), now, now, now)
+
+	sendWS := func(v any) {
+		raw, _ := json.Marshal(v)
+		almaWSMu.Lock()
+		c := almaWSConn
+		almaWSMu.Unlock()
+		_ = c.Write(context.Background(), websocket.MessageText, raw)
+	}
+	sendWS(map[string]any{
+		"type": "message_added",
+		"data": map[string]any{
+			"threadId": tid,
+			"message":  map[string]any{"id": "asst-1", "role": "assistant", "parts": []map[string]any{{"type": "text", "text": "好的！"}}},
+		},
+	})
+	sendWS(map[string]any{
+		"type": "message_delta",
+		"data": map[string]any{
+			"threadId":  tid,
+			"messageId": "asst-1",
+			"deltas":    []map[string]any{{"type": "text-delta", "textDelta": "\n" + voicePath}},
+		},
+	})
+	sendWS(map[string]any{
+		"type": "generation_completed",
+		"data": map[string]any{"threadId": tid, "assistantMessageId": "asst-1"},
+	})
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		uf := len(uploadedFiles)
+		mu.Unlock()
+		if uf > 0 {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	mu.Lock()
+	var sawStreamEnd, sawVoiceUpload bool
+	for _, m := range sentMsgs {
+		if st, ok := m["stream"].(map[string]any); ok && int(st["state"].(float64)) == qqbotapi.StreamStateEnd {
+			sawStreamEnd = true
+		}
+	}
+	for _, f := range uploadedFiles {
+		if int(f["file_type"].(float64)) == qqbotapi.MediaVoice {
+			sawVoiceUpload = true
+		}
+	}
+	mu.Unlock()
+	if !sawStreamEnd {
+		t.Fatalf("expected C2C incremental stream state=10 completion, got %+v", sentMsgs)
+	}
+	if !sawVoiceUpload {
+		t.Fatalf("expected outbound .mp3 uploaded as MediaVoice (3), got %+v", uploadedFiles)
+	}
+
+	// 5. Slash command /continue attaches to desktop thread.
+	handled, err := b.handleCommand(&qqbotapi.MessageEvent{
+		EventType: qqbotapi.EventC2CMessageCreate,
+		ID:        "cmd-cont",
+		Author:    qqbotapi.Author{UserOpenID: "u1"},
+	}, "c2c:u1", "/continue 1")
+	if !handled || err != nil {
+		t.Fatalf("/continue failed: handled=%v err=%v", handled, err)
+	}
+	if got := b.activeThreadID("c2c:u1"); got != "desk-1" {
+		t.Fatalf("expected attached thread desk-1, got %q", got)
+	}
+}
+
+func TestChatSendAndCronSend(t *testing.T) {
+	var gotPath string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/app/getAppAccessToken" {
+			_, _ = w.Write([]byte(`{"access_token":"tok","expires_in":7200}`))
+			return
+		}
+		gotPath = r.URL.Path
+		_, _ = w.Write([]byte(`{"id":"sent-1"}`))
+	}))
+	defer srv.Close()
+
+	store := jsonx.NewObject()
+	store.Set("qqbot", obj("enabled", true, "appId", "1", "clientSecret", "s", "markdownSupport", true))
+	svc := New(Config{
+		Settings:  func(context.Context) (*jsonx.Object, error) { return store, nil },
+		APIBase:   srv.URL,
+		TokenBase: srv.URL,
+	})
+	svc.mu.Lock()
+	svc.b = newBridge(svc, ReadSettings(store))
+	svc.mu.Unlock()
+	defer svc.Close()
+
+	if err := svc.CronSend(context.Background(), "group:G999", "hello cron"); err != nil {
+		t.Fatalf("CronSend failed: %v", err)
+	}
+	if gotPath != "/v2/groups/G999/messages" {
+		t.Fatalf("expected group path, got %q", gotPath)
+	}
+	out, _ := svc.ChatSend(context.Background(), obj("chatId", "c2c:U888", "kind", "text", "text", "hi"))
+	if out.Val("sent") != true || gotPath != "/v2/users/U888/messages" {
+		t.Fatalf("ChatSend unexpected: out=%+v path=%q", out, gotPath)
+	}
+}
+
+func TestInteractiveApprovalsAndQuestions(t *testing.T) {
+	t.Setenv("ALMA_TOOL_APPROVAL", "ask")
+	var mu sync.Mutex
+	var sentBodies []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/app/getAppAccessToken" {
+			_, _ = w.Write([]byte(`{"access_token":"tok","expires_in":7200}`))
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/interactions/") {
+			_, _ = w.Write([]byte(`{}`))
+			return
+		}
+		var raw json.RawMessage
+		_ = json.NewDecoder(r.Body).Decode(&raw)
+		mu.Lock()
+		sentBodies = append(sentBodies, string(raw))
+		mu.Unlock()
+		_, _ = w.Write([]byte(`{"id":"m1"}`))
+	}))
+	defer srv.Close()
+
+	waitBody := func(substr string) string {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			mu.Lock()
+			for _, body := range sentBodies {
+				if strings.Contains(body, substr) {
+					mu.Unlock()
+					return body
+				}
+			}
+			mu.Unlock()
+			time.Sleep(10 * time.Millisecond)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		t.Fatalf("timed out waiting for %q in %v", substr, sentBodies)
+		return ""
+	}
+
+	var svc *Service
+	approvals := &toolapproval.Dispatcher{
+		InteractiveChannel: func(p string) bool { return p == Platform && svc != nil && svc.InteractiveEnabled() },
+	}
+	questions := &userquestion.Dispatcher{}
+	store := jsonx.NewObject()
+	store.Set("qqbot", obj("enabled", true, "appId", "1", "clientSecret", "s", "interactiveApproval", true, "markdownSupport", true))
+	svc = New(Config{
+		Settings:  func(context.Context) (*jsonx.Object, error) { return store, nil },
+		Approvals: approvals,
+		Questions: questions,
+		APIBase:   srv.URL,
+		TokenBase: srv.URL,
+	})
+	b := newBridge(svc, ReadSettings(store))
+	svc.mu.Lock()
+	svc.b = b
+	svc.mu.Unlock()
+	b.subscribeInteractions()
+	defer svc.Close()
+
+	if !svc.InteractiveEnabled() {
+		t.Fatal("expected InteractiveEnabled() to be true when bridge is live")
+	}
+
+	target := qqbotapi.Target{Scope: qqbotapi.ScopeGroup, ID: "G1"}
+	chatID := qqbotapi.FormatChatID(qqbotapi.ScopeGroup, "G1")
+	b.mu.Lock()
+	b.pending["th-1"] = &turn{threadID: "th-1", chatID: chatID, senderID: "U1", target: target, msgID: "in-1"}
+	b.mu.Unlock()
+
+	// 1. Tool approval: verify real "show" event, SpecifyUserIDs, bystander denial, and requester allow_once.
+	decCh := make(chan toolapproval.Decision, 1)
+	go func() {
+		decCh <- approvals.Request(context.Background(), toolapproval.InputFrom(obj(
+			"source", "bash",
+			"title", "Run command",
+			"message", "Execute echo",
+			"threadId", "th-1",
+			"metadata", obj("source", "qqbot", "command", "echo hello"),
+		)))
+	}()
+
+	card := waitBody("echo hello")
+	if !strings.Contains(card, `"specify_user_ids":["U1"]`) {
+		t.Fatalf("expected button permission scoped to U1, got %s", card)
+	}
+	b.mu.Lock()
+	var reqID string
+	for k := range b.pendingA {
+		reqID = k
+	}
+	b.mu.Unlock()
+	if reqID == "" {
+		t.Fatal("expected pendingA to record approval requestId")
+	}
+
+	// Bystander U2 click must be ignored.
+	b.handleInteraction(&qqbotapi.InteractionEvent{
+		ID:          "int-deny",
+		ChatType:    1,
+		GroupOpenID: "G1",
+		Data: qqbotapi.InteractionData{
+			Resolved: qqbotapi.InteractionResolved{ButtonData: approvalBtnPrefix + reqID + ":deny", UserID: "U2"},
+		},
+	})
+	select {
+	case dec := <-decCh:
+		t.Fatalf("bystander should not resolve approval: %+v", dec)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	// Originating requester U1 click approves.
+	b.handleInteraction(&qqbotapi.InteractionEvent{
+		ID:          "int-allow",
+		ChatType:    1,
+		GroupOpenID: "G1",
+		Data: qqbotapi.InteractionData{
+			Resolved: qqbotapi.InteractionResolved{ButtonData: approvalBtnPrefix + reqID + ":allow_once", UserID: "U1"},
+		},
+	})
+	dec := <-decCh
+	if !dec.Approved || dec.Action != "allow_once" {
+		t.Fatalf("expected allow_once approved decision, got %+v", dec)
+	}
+
+	// 2. Multi-question AskUserQuestion: Q1 inline buttons (scoped to U1), Q2 free-text ("custom").
+	qResCh := make(chan userquestion.Result, 1)
+	go func() {
+		qResCh <- questions.Request(context.Background(), userquestion.Input{
+			ThreadID: "th-1",
+			Questions: []any{
+				obj("question", "Language?", "options", []any{obj("label", "Go"), obj("label", "Rust")}),
+				obj("question", "Why?"),
+			},
+		})
+	}()
+
+	q1Body := waitBody("Language?")
+	if !strings.Contains(q1Body, "(1/2)") || !strings.Contains(q1Body, `"specify_user_ids":["U1"]`) {
+		t.Fatalf("unexpected Q1 body: %s", q1Body)
+	}
+	b.mu.Lock()
+	pq := b.pendingQ[chatID]
+	b.mu.Unlock()
+	if pq == nil {
+		t.Fatal("expected pendingQ entry")
+	}
+
+	// Bystander click on Q1 ignored.
+	b.handleInteraction(&qqbotapi.InteractionEvent{
+		ID:          "q-bystander",
+		ChatType:    1,
+		GroupOpenID: "G1",
+		Data: qqbotapi.InteractionData{
+			Resolved: qqbotapi.InteractionResolved{ButtonData: questionBtnPrefix + pq.reqID + ":0:0", UserID: "U2"},
+		},
+	})
+	// Requester clicks option 0 ("Go") -> advances to Q2.
+	b.handleInteraction(&qqbotapi.InteractionEvent{
+		ID:          "q-u1",
+		ChatType:    1,
+		GroupOpenID: "G1",
+		Data: qqbotapi.InteractionData{
+			Resolved: qqbotapi.InteractionResolved{ButtonData: questionBtnPrefix + pq.reqID + ":0:0", UserID: "U1"},
+		},
+	})
+	waitBody("(2/2) Why?")
+
+	// Bystander text must not consume Q2.
+	if b.tryConsumePendingQuestion(chatID, "U2", target, "m-u2", "hijack") {
+		t.Fatal("bystander text must not consume pending question")
+	}
+	// Requester replies free text -> submits action="accept" with custom field.
+	if !b.tryConsumePendingQuestion(chatID, "U1", target, "m-u1", "fast and simple") {
+		t.Fatal("expected requester text to consume Q2")
+	}
+	qRes := <-qResCh
+	if qRes.Action != "accept" || len(qRes.Answers) != 2 {
+		t.Fatalf("unexpected question result: %+v", qRes)
+	}
+	a0, _ := jsonx.AsObject(qRes.Answers[0])
+	a1, _ := jsonx.AsObject(qRes.Answers[1])
+	if jsonx.MarshalString(a0.Val("selected")) != `["Go"]` || a1.Val("custom") != "fast and simple" {
+		t.Fatalf("unexpected answers: a0=%s a1=%s", jsonx.MarshalString(a0), jsonx.MarshalString(a1))
+	}
+
+	// 3. Resolved event clears stale pendingQ so subsequent messages are not swallowed.
+	qResCh2 := make(chan userquestion.Result, 1)
+	go func() {
+		qResCh2 <- questions.Request(context.Background(), userquestion.Input{
+			ThreadID:  "th-1",
+			Questions: []any{obj("question", "Cancelled?")},
+		})
+	}()
+	waitBody("Cancelled?")
+	b.mu.Lock()
+	pq2 := b.pendingQ[chatID]
+	b.mu.Unlock()
+	if pq2 == nil {
+		t.Fatal("expected pendingQ for second question")
+	}
+	questions.Respond(pq2.reqID, obj("action", "decline"))
+	<-qResCh2
+	time.Sleep(30 * time.Millisecond)
+	if b.tryConsumePendingQuestion(chatID, "U1", target, "m-after", "normal message") {
+		t.Fatal("stale pendingQ must not swallow message after resolved event")
+	}
+}

@@ -1082,14 +1082,14 @@ function truncate(str, len = 60) {
  * "delivered" into the void, so refuse a value that resolves to a thread and
  * warn on anything that does not look like a Telegram target.
  */
-const CRON_DELIVERY_PLATFORMS = ['telegram', 'discord', 'weixin', 'feishu', 'lark', 'dingtalk'];
+const CRON_DELIVERY_PLATFORMS = ['telegram', 'discord', 'weixin', 'feishu', 'lark', 'dingtalk', 'qqbot'];
 
 /** A plugin's channel as a delivery platform: plugin:<plugin>:<channel> (#512). */
 const PLUGIN_CHANNEL = /^plugin:[^/\s]+$/;
 
 function checkDeliveryPlatform(platform) {
     if (CRON_DELIVERY_PLATFORMS.includes(platform) || PLUGIN_CHANNEL.test(platform || '')) return;
-    console.error("❌ --delivery-platform must be telegram, discord, weixin, feishu, lark, dingtalk or a plugin's channel (see `alma send chats`)");
+    console.error("❌ --delivery-platform must be telegram, discord, weixin, feishu, lark, dingtalk, qqbot or a plugin's channel (see `alma send chats`)");
     process.exit(1);
 }
 
@@ -1152,6 +1152,9 @@ async function validateDeliverTo(value, platform = 'telegram') {
     }
     if (platform === 'telegram' && !/^-?\d+$/.test(value) && !/^@[A-Za-z0-9_]{4,}$/.test(value)) {
         console.error(`⚠️  --deliver-to ${value} does not look like a Telegram chat id (numeric, negative for groups) or @channel — delivery may fail.`);
+    }
+    if (platform === 'qqbot' && !/^(c2c|group):.+/.test(value)) {
+        console.error(`⚠️  --deliver-to ${value} does not look like a QQBot chat id (c2c:<user_openid> or group:<group_openid>) — delivery may fail.`);
     }
 }
 
@@ -1940,7 +1943,7 @@ Usage:
 
   alma send <photo|file|audio|video|voice> [--chat <id> | --thread <id>] <path> [caption]   Send a file to a chat or thread
   alma send widget "/absolute/path/widget.html" [title]   In a herdr pane: a live page drawn in the user's Alma chat
-  alma send text [--platform weixin|telegram|discord|feishu|lark|dingtalk] [--chat <id>] "<text>"   Send text as is to a channel chat (--file <path|-> for a file or stdin)
+  alma send text [--platform weixin|telegram|discord|feishu|lark|dingtalk|qqbot] [--chat <id>] "<text>"   Send text as is to a channel chat (--file <path|-> for a file or stdin)
   alma send chats [--json]   The chats of plugins' channels, by the address --chat and cron's --deliver-to take
   alma chat <list|history|search>      Telegram chats Alma is in
   alma group <list|history|search|send|send-photo> ...   Telegram group chats
@@ -11118,7 +11121,7 @@ Without --squad: the squad of the project this folder is in.`;
                 console.error('  --thread-id ID         (main mode) the Alma thread to run in — ALMA_THREAD_ID of the current conversation');
                 console.error('  --bot SLUG             a routine of that bot: it wakes the bot (its soul, memory, model) and posts in');
                 console.error('                         the bot\'s DM, or --deliver-to one of its channels. A bot\'s own turn defaults to itself.');
-                console.error('  --delivery-platform telegram|discord|weixin|feishu|lark|dingtalk   external delivery channel (default: telegram)');
+                console.error('  --delivery-platform telegram|discord|weixin|feishu|lark|dingtalk|qqbot   external delivery channel (default: telegram)');
                 console.error('  --deliver-to CHAT_ID   send to an explicitly authorized external target; Telegram chat/group id or Discord channel id,');
                 console.error('                         WeChat user id, i.e. ALMA_CHAT_ID when a channel message triggered this turn. NOT an Alma thread id.');
                 console.error("                         A chat of a plugin's channel by its address, plugin:…/… (`alma send chats` lists them).");
@@ -12887,7 +12890,7 @@ Without --squad: the squad of the project this folder is in.`;
         // (Discord: smithereens — a WeChat notice had to go through a cron
         // job, which the model rewrote).
         const usage = () => {
-            console.error('Usage: alma send text [--platform weixin|telegram|discord|feishu|lark|dingtalk] [--chat <chatId>] "<text>"');
+            console.error('Usage: alma send text [--platform weixin|telegram|discord|feishu|lark|dingtalk|qqbot] [--chat <chatId>] "<text>"');
             console.error('       alma send text [--platform p] [--chat <chatId>] --file <path|->   (the text from a file, or stdin)');
             console.error('--chat defaults to ALMA_CHAT_ID (set when a channel message started this turn). For WeChat it is the user id (…@im.wechat).');
             console.error('--platform defaults to the platform the chat id is linked to; a …@im.wechat id is WeChat.');
@@ -12932,8 +12935,8 @@ Without --squad: the squad of the project this folder is in.`;
             process.exit(1);
         }
         const p = platform.trim().toLowerCase();
-        if (p && !['weixin', 'wechat', 'telegram', 'discord', 'feishu', 'lark', 'dingtalk'].includes(p) && !PLUGIN_CHANNEL.test(platform.trim())) {
-            console.error(`❌ Unknown platform: ${platform}. Use weixin, telegram, discord, feishu, lark or dingtalk; a plugin's chat goes in --chat alone (\`alma send chats\`).`);
+        if (p && !['weixin', 'wechat', 'telegram', 'discord', 'feishu', 'lark', 'dingtalk', 'qqbot'].includes(p) && !PLUGIN_CHANNEL.test(platform.trim())) {
+            console.error(`❌ Unknown platform: ${platform}. Use weixin, telegram, discord, feishu, lark, dingtalk or qqbot; a plugin's chat goes in --chat alone (\`alma send chats\`).`);
             process.exit(1);
         }
         let resp;
@@ -12998,7 +13001,7 @@ Without --squad: the squad of the project this folder is in.`;
         if (!subcmd || (!actualFilePath && !(isVoice && voiceText))) {
             console.error('Usage: alma send <photo|file|audio|video|voice|widget> [--chat <chatId> | --thread <threadId>] <filePath> [caption]');
             console.error('       alma send widget "/absolute/path/widget.html" [title]   (a live page in the herdr chat)');
-            console.error('       alma send text [--platform weixin|telegram|discord|feishu|lark|dingtalk] [--chat <chatId>] "<text>"   (the text as is)');
+            console.error('       alma send text [--platform weixin|telegram|discord|feishu|lark|dingtalk|qqbot] [--chat <chatId>] "<text>"   (the text as is)');
             console.error('       alma send voice [--thread <threadId>] --text "words to say"   (read out with your voice, GUI threads)');
             console.error("       alma send chats [--json]   (the chats of plugins' channels, by the address --chat takes)");
             console.error('Goes to the chat the message came from: the Alma conversation, or the channel (ALMA_THREAD_ID / ALMA_CHAT_ID, set by Alma during tool execution).');

@@ -10,6 +10,7 @@ const CHANNEL_SOURCES: Record<string, true> = {
     discord: true,
     weixin: true,
     dingtalk: true,
+    qqbot: true,
     raft: true,
 };
 

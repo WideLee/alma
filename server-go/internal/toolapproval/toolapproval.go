@@ -139,6 +139,10 @@ type Dispatcher struct {
 	// Notify pushes a card that was just raised to the paired phones (the
 	// phone's notification); it must not block. nil sends none.
 	Notify func(request *jsonx.Object)
+	// InteractiveChannel reports whether a messaging channel supports
+	// interactive tool approval (e.g. "qqbot" Inline Keyboards). When it
+	// returns true, turns/threads from that channel are NOT auto-approved.
+	InteractiveChannel func(platform string) bool
 
 	mu        sync.Mutex
 	pending   map[string]*entry
@@ -372,7 +376,7 @@ func policyKeys(in Input) []string {
 }
 
 // skipsForChannelSource is shouldSkipApprovalForChannelSource.
-func skipsForChannelSource(in Input) bool {
+func skipsForChannelSource(in Input, interactive func(string) bool) bool {
 	meta := in.metadata()
 	if meta == nil {
 		return false
@@ -385,6 +389,9 @@ func skipsForChannelSource(in Input) bool {
 	case strings.HasPrefix(s, "telegram"):
 		return true
 	}
+	if s == "qqbot" {
+		return interactive == nil || !interactive("qqbot")
+	}
 	switch s {
 	case "discord", "feishu", "lark", "dingtalk", "weixin", "cron", "heartbeat", "dispatch", "routed":
 		return true
@@ -392,7 +399,10 @@ func skipsForChannelSource(in Input) bool {
 	return false
 }
 
-func channelPlatform(p string) bool {
+func channelPlatform(p string, interactive func(string) bool) bool {
+	if p == "qqbot" {
+		return interactive == nil || !interactive("qqbot")
+	}
 	switch p {
 	case "telegram", "discord", "feishu", "lark", "dingtalk", "weixin":
 		return true
@@ -464,11 +474,11 @@ func skipsForTrustedWorkspace(db *sql.DB, tid string) bool {
 
 // skipsForThread is shouldSkipApprovalForThread: the thread's active
 // channel mapping decides; without one, any mapping (inactive included).
-func skipsForThread(db *sql.DB, tid string) bool {
+func skipsForThread(db *sql.DB, tid string, interactive func(string) bool) bool {
 	var p string
 	err := db.QueryRow(`SELECT platform FROM channel_mappings WHERE thread_id = ? AND is_active = 1 AND COALESCE(attached, 0) = 0 LIMIT 1`, tid).Scan(&p)
 	if err == nil {
-		return channelPlatform(p)
+		return channelPlatform(p, interactive)
 	}
 	if err != sql.ErrNoRows {
 		return false
@@ -476,7 +486,7 @@ func skipsForThread(db *sql.DB, tid string) bool {
 	if err := db.QueryRow(`SELECT platform FROM channel_mappings WHERE thread_id = ? AND COALESCE(attached, 0) = 0 LIMIT 1`, tid).Scan(&p); err != nil {
 		return false
 	}
-	return channelPlatform(p)
+	return channelPlatform(p, interactive)
 }
 
 // skipsForCronThread is shouldSkipApprovalForCronThread. drizzle parses the
@@ -541,8 +551,8 @@ func (d *Dispatcher) Decide(in Input) (Decision, bool) {
 	switch {
 	case db != nil && skipsGlobally(db),
 		meta != nil && meta.Val("isSubagent") == true,
-		skipsForChannelSource(in),
-		db != nil && hasTID && skipsForThread(db, tid),
+		skipsForChannelSource(in, d.InteractiveChannel),
+		db != nil && hasTID && skipsForThread(db, tid, d.InteractiveChannel),
 		db != nil && hasTID && skipsForCronThread(db, tid),
 		db != nil && hasTID && skipsForTrustedWorkspace(db, tid):
 		return quick(true, "approved", "allow_once")

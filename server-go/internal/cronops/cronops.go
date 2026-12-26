@@ -76,6 +76,8 @@ type Ops struct {
 	// Dingtalk sends to a DingTalk chat (dingtalk.Service.CronSend,
 	// yetone/alma-releases#960): the robot is Go's alone.
 	Dingtalk func(ctx context.Context, chatID, text string) error
+	// QQBot sends to a QQ Bot chat (qqbot.Service.CronSend): Go's alone.
+	QQBot func(ctx context.Context, chatID, text string) error
 	// Plugin sends to an allowed chat of a plugin's channel
 	// ("plugin:<plugin>:<channel>", #512): Go's alone as well.
 	Plugin func(ctx context.Context, channel, chat, text string) error
