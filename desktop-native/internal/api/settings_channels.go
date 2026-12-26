@@ -479,3 +479,81 @@ func (c *Client) PluginChannels(ctx context.Context) ([]PluginChannel, error) {
 	}
 	return out.Channels, nil
 }
+
+// CHQQBotStatus is GET /api/qqbot/status: the QQ Bot's Gateway connection
+// and who its allowlist turned away.
+type CHQQBotStatus struct {
+	Running       bool        `json:"running"`
+	Connected     bool        `json:"connected"`
+	StartedAt     *int64      `json:"startedAt"`
+	LastEventTime *int64      `json:"lastEventTime"`
+	LastError     string      `json:"lastError"`
+	Blocked       []CHBlocked `json:"blocked,omitempty"`
+}
+
+// CHQQBotConnect is GET / POST /api/qqbot/connect/*.
+type CHQQBotConnect struct {
+	Phase      string `json:"phase"`
+	ConnectURL string `json:"connectUrl"`
+	QRDataURL  string `json:"qrDataUrl"`
+	Error      string `json:"error"`
+	Configured bool   `json:"configured"`
+	AppID      string `json:"appId"`
+}
+
+// CHQQBotStatusGet is GET /api/qqbot/status.
+func (c *Client) CHQQBotStatusGet(ctx context.Context) (*CHQQBotStatus, error) {
+	var out CHQQBotStatus
+	if err := c.wsDo(ctx, http.MethodGet, "/api/qqbot/status", nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// CHTestQQBot is POST /api/settings/test-qqbot.
+func (c *Client) CHTestQQBot(ctx context.Context, appID, secret string) (string, error) {
+	var out struct {
+		OK    bool   `json:"ok"`
+		Error string `json:"error"`
+	}
+	if err := c.wsDo(ctx, http.MethodPost, "/api/settings/test-qqbot", map[string]any{"appId": appID, "clientSecret": secret}, &out); err != nil {
+		return "", err
+	}
+	if !out.OK && out.Error == "" {
+		out.Error = "Test failed"
+	}
+	return out.Error, nil
+}
+
+// CHQQBotRestart is POST /api/qqbot/restart.
+func (c *Client) CHQQBotRestart(ctx context.Context) error {
+	return c.wsDo(ctx, http.MethodPost, "/api/qqbot/restart", nil, nil)
+}
+
+// CHQQBotQRState is GET /api/qqbot/connect/state.
+func (c *Client) CHQQBotQRState(ctx context.Context) (*CHQQBotConnect, error) {
+	var out CHQQBotConnect
+	if err := c.wsDo(ctx, http.MethodGet, "/api/qqbot/connect/state", nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// CHQQBotQRStart is POST /api/qqbot/connect/start.
+func (c *Client) CHQQBotQRStart(ctx context.Context) (*CHQQBotConnect, error) {
+	var out CHQQBotConnect
+	if err := c.wsDo(ctx, http.MethodPost, "/api/qqbot/connect/start", nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// CHQQBotQRCancel is POST /api/qqbot/connect/cancel.
+func (c *Client) CHQQBotQRCancel(ctx context.Context) error {
+	return c.wsDo(ctx, http.MethodPost, "/api/qqbot/connect/cancel", nil, nil)
+}
+
+// CHQQBotDisconnect is POST /api/qqbot/disconnect.
+func (c *Client) CHQQBotDisconnect(ctx context.Context) error {
+	return c.wsDo(ctx, http.MethodPost, "/api/qqbot/disconnect", nil, nil)
+}
