@@ -2,7 +2,9 @@ package qqbot
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
 	"slices"
 	"strconv"
 	"strings"
@@ -47,22 +49,104 @@ func (b *bridge) pendingForThread(threadID string) *turn {
 	return b.pending[threadID]
 }
 
+func (b *bridge) deletePendingApprovalLocked(reqID string) {
+	delete(b.pendingA, reqID)
+	if idx := slices.Index(b.pendingAOrder, reqID); idx >= 0 {
+		b.pendingAOrder = slices.Delete(b.pendingAOrder, idx, idx+1)
+	}
+}
+
 func (b *bridge) clearChatInteractions(chatID string) {
 	b.mu.Lock()
 	delete(b.pendingQ, chatID)
+	var toDelete []string
 	for reqID, pa := range b.pendingA {
 		if pa.chatID == chatID {
-			delete(b.pendingA, reqID)
+			toDelete = append(toDelete, reqID)
 		}
+	}
+	for _, reqID := range toDelete {
+		b.deletePendingApprovalLocked(reqID)
 	}
 	b.mu.Unlock()
 }
 
-func buttonPermFor(senderID string) qqbotapi.ButtonPermission {
-	if senderID != "" {
-		return qqbotapi.ButtonPermission{Type: 0, SpecifyUserIDs: []string{senderID}}
-	}
+func buttonPermFor(_ qqbotapi.Target, _ string) qqbotapi.ButtonPermission {
+	// QQ channels_messages cleanKeyboardSpecifyUserIDs expects numeric uint64 UINs
+	// in groups and replaces non-numeric OpenIDs with ["0"], locking everyone out.
+	// Use Type: 2 (ALL) at the QQ layer and enforce sender ownership server-side.
 	return qqbotapi.ButtonPermission{Type: 2}
+}
+
+func approvalResultLabel(action string) string {
+	switch action {
+	case "allow_once":
+		return "已允许一次 ✅"
+	case "allow_always":
+		return "已始终允许 ⭐"
+	default:
+		return "已拒绝 ❌"
+	}
+}
+
+func parseApprovalReply(text string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(text)) {
+	case "1", "允许", "允许一次", "同意", "确认", "y", "yes", "ok", "allow", "allow_once":
+		return "allow_once", true
+	case "2", "始终允许", "总是允许", "永久允许", "always", "allow_always":
+		return "allow_always", true
+	case "3", "拒绝", "不同意", "取消", "n", "no", "deny", "reject":
+		return "deny", true
+	default:
+		return "", false
+	}
+}
+
+func (b *bridge) sendInteractiveCard(target qqbotapi.Target, inboundMsgID, mdText, plainText string, kb *qqbotapi.InlineKeyboard) bool {
+	if !b.settings().MarkdownSupport || kb == nil {
+		b.replyStatic(target, inboundMsgID, plainText, nil)
+		return true
+	}
+	msgID, seq := b.limiter.Next(inboundMsgID)
+	ctx, cancel := context.WithTimeout(b.ctx, 30*time.Second)
+	resp, err := b.api.SendMarkdown(ctx, target, mdText, qqbotapi.SendOptions{
+		MsgID:         msgID,
+		MsgSeq:        seq,
+		Keyboard:      kb,
+		FallbackPlain: false,
+	})
+	cancel()
+	if err == nil {
+		if resp != nil && resp.ExtInfo.RefIdx != "" {
+			b.rememberRef(resp.ExtInfo.RefIdx, "Alma", mdText)
+		}
+		return true
+	}
+	if b.ctx.Err() != nil {
+		return false
+	}
+	b.logf("interactive card failed (%v), falling back to plain text", err)
+	var apiErr *qqbotapi.APIError
+	if !(errors.As(err, &apiErr) && (apiErr.Status == http.StatusBadRequest || apiErr.Status == http.StatusForbidden)) {
+		msgID, seq = b.limiter.Next(inboundMsgID)
+	}
+	ctx2, cancel2 := context.WithTimeout(b.ctx, 30*time.Second)
+	resp2, err2 := b.api.SendText(ctx2, target, plainText, qqbotapi.SendOptions{
+		MsgID:  msgID,
+		MsgSeq: seq,
+	})
+	cancel2()
+	if err2 != nil {
+		b.mu.Lock()
+		b.lastError = err2.Error()
+		b.mu.Unlock()
+		b.logf("plain fallback send failed: %v", err2)
+		return false
+	}
+	if resp2 != nil && resp2.ExtInfo.RefIdx != "" {
+		b.rememberRef(resp2.ExtInfo.RefIdx, "Alma", plainText)
+	}
+	return true
 }
 
 func (b *bridge) onApprovalEvent(raw []byte) {
@@ -82,7 +166,7 @@ func (b *bridge) onApprovalEvent(raw []byte) {
 		}
 		if reqID := str(dec.Val("requestId")); reqID != "" {
 			b.mu.Lock()
-			delete(b.pendingA, reqID)
+			b.deletePendingApprovalLocked(reqID)
 			b.mu.Unlock()
 		}
 		return
@@ -142,13 +226,17 @@ func (b *bridge) onApprovalEvent(raw []byte) {
 	if title == "" {
 		title = "需要工具执行确认"
 	}
-	text := fmt.Sprintf("🔐 **%s**\n工具：`%s`\n```\n%s\n```", title, toolName, summary)
+	mdText := fmt.Sprintf("🔐 **%s**\n工具：`%s`\n```\n%s\n```\n也可直接回复 `1` 允许一次 / `2` 始终允许 / `3` 拒绝", title, toolName, summary)
+	plainText := fmt.Sprintf("🔐 %s\n工具：%s\n%s\n\n请回复：1 允许一次 / 2 始终允许 / 3 拒绝", title, toolName, summary)
 
 	b.mu.Lock()
+	if _, exists := b.pendingA[reqID]; !exists {
+		b.pendingAOrder = append(b.pendingAOrder, reqID)
+	}
 	b.pendingA[reqID] = pendingApproval{chatID: t.chatID, senderID: t.senderID}
 	b.mu.Unlock()
 
-	perm := buttonPermFor(t.senderID)
+	perm := buttonPermFor(t.target, t.senderID)
 	kb := &qqbotapi.InlineKeyboard{
 		Content: &qqbotapi.CustomKeyboard{
 			Rows: []*qqbotapi.KeyboardRow{
@@ -156,19 +244,19 @@ func (b *bridge) onApprovalEvent(raw []byte) {
 					Buttons: []*qqbotapi.KeyboardButton{
 						{
 							ID:         "allow_once",
-							GroupID:    reqID,
+							GroupID:    "ap",
 							RenderData: qqbotapi.ButtonRenderData{Label: "✅ 允许一次", VisitedLabel: "已允许", Style: 4},
 							Action:     qqbotapi.ButtonActionConfig{Type: 1, Permission: perm, Data: approvalBtnPrefix + reqID + ":allow_once"},
 						},
 						{
 							ID:         "allow_always",
-							GroupID:    reqID,
+							GroupID:    "ap",
 							RenderData: qqbotapi.ButtonRenderData{Label: "⭐ 始终允许", VisitedLabel: "已允许", Style: 1},
 							Action:     qqbotapi.ButtonActionConfig{Type: 1, Permission: perm, Data: approvalBtnPrefix + reqID + ":allow_always"},
 						},
 						{
 							ID:         "deny",
-							GroupID:    reqID,
+							GroupID:    "ap",
 							RenderData: qqbotapi.ButtonRenderData{Label: "❌ 拒绝", VisitedLabel: "已拒绝", Style: 3},
 							Action:     qqbotapi.ButtonActionConfig{Type: 1, Permission: perm, Data: approvalBtnPrefix + reqID + ":deny"},
 						},
@@ -177,7 +265,13 @@ func (b *bridge) onApprovalEvent(raw []byte) {
 			},
 		},
 	}
-	go b.replyStatic(t.target, t.msgID, text, kb)
+	go func() {
+		if !b.sendInteractiveCard(t.target, t.msgID, mdText, plainText, kb) {
+			b.mu.Lock()
+			b.deletePendingApprovalLocked(reqID)
+			b.mu.Unlock()
+		}
+	}()
 }
 
 func (b *bridge) onQuestionEvent(raw []byte) {
@@ -270,14 +364,28 @@ func (b *bridge) sendQuestionStep(target qqbotapi.Target, msgID string, pq *pend
 	opts := pq.options[qIdx]
 	multi := pq.multi[qIdx]
 
+	var sb strings.Builder
+	sb.WriteString(prefix + qText)
+	for i, lbl := range opts {
+		sb.WriteString(fmt.Sprintf("\n%d. %s", i+1, lbl))
+	}
+	if len(opts) > 0 {
+		if multi {
+			sb.WriteString("\n（回复编号，多选用逗号分隔，如 1,2）")
+		} else {
+			sb.WriteString("\n（直接回复编号或文字）")
+		}
+	}
+	plainText := sb.String()
+
 	if !multi && len(opts) > 0 && len(opts) <= 5 {
-		perm := buttonPermFor(pq.senderID)
+		perm := buttonPermFor(target, pq.senderID)
 		var rows []*qqbotapi.KeyboardRow
 		var row []*qqbotapi.KeyboardButton
 		for i, lbl := range opts {
 			row = append(row, &qqbotapi.KeyboardButton{
 				ID:         fmt.Sprintf("opt_%d_%d", qIdx, i),
-				GroupID:    fmt.Sprintf("%s_%d", pq.reqID, qIdx),
+				GroupID:    fmt.Sprintf("q%d", qIdx),
 				RenderData: qqbotapi.ButtonRenderData{Label: cut16(lbl, 16), VisitedLabel: "已选择", Style: 1},
 				Action: qqbotapi.ButtonActionConfig{
 					Type:       1,
@@ -294,23 +402,11 @@ func (b *bridge) sendQuestionStep(target qqbotapi.Target, msgID string, pq *pend
 			rows = append(rows, &qqbotapi.KeyboardRow{Buttons: row})
 		}
 		kb := &qqbotapi.InlineKeyboard{Content: &qqbotapi.CustomKeyboard{Rows: rows}}
-		b.replyStatic(target, msgID, prefix+qText, kb)
+		b.sendInteractiveCard(target, msgID, prefix+qText, plainText, kb)
 		return
 	}
 
-	var sb strings.Builder
-	sb.WriteString(prefix + qText)
-	for i, lbl := range opts {
-		sb.WriteString(fmt.Sprintf("\n%d. %s", i+1, lbl))
-	}
-	if len(opts) > 0 {
-		if multi {
-			sb.WriteString("\n（回复编号，多选用逗号分隔，如 1,2）")
-		} else {
-			sb.WriteString("\n（直接回复编号或文字）")
-		}
-	}
-	b.replyStatic(target, msgID, sb.String(), nil)
+	b.replyStatic(target, msgID, plainText, nil)
 }
 
 func (b *bridge) allowedInteraction(ev *qqbotapi.InteractionEvent) bool {
@@ -380,19 +476,13 @@ func (b *bridge) handleInteraction(ev *qqbotapi.InteractionEvent) {
 		b.ackInteraction(ev.ID, 0)
 		ok := b.s.cfg.Approvals.Respond(reqID, obj("action", action))
 		b.mu.Lock()
-		delete(b.pendingA, reqID)
+		b.deletePendingApprovalLocked(reqID)
 		b.mu.Unlock()
 		if !ok {
 			b.replyStatic(target, msgID, "ℹ️ 该确认请求已在其他端处理或已过期。", nil)
 			return
 		}
-		label := "已拒绝 ❌"
-		if action == "allow_once" {
-			label = "已允许一次 ✅"
-		} else if action == "allow_always" {
-			label = "已始终允许 ⭐"
-		}
-		b.replyStatic(target, msgID, label, nil)
+		b.replyStatic(target, msgID, approvalResultLabel(action), nil)
 		return
 	}
 
@@ -458,6 +548,41 @@ func (b *bridge) handleInteraction(ev *qqbotapi.InteractionEvent) {
 	}
 
 	b.ackInteraction(ev.ID, 0)
+}
+
+func (b *bridge) tryConsumePendingApproval(chatID, senderID string, target qqbotapi.Target, msgID, text string) bool {
+	if strings.HasPrefix(strings.TrimSpace(text), "/") || b.s.cfg.Approvals == nil {
+		return false
+	}
+	action, ok := parseApprovalReply(text)
+	if !ok {
+		return false
+	}
+	b.mu.Lock()
+	var reqID string
+	for _, id := range b.pendingAOrder {
+		cur, exists := b.pendingA[id]
+		if !exists || cur.chatID != chatID {
+			continue
+		}
+		if cur.senderID != "" && senderID != cur.senderID {
+			continue
+		}
+		reqID = id
+		break
+	}
+	if reqID == "" {
+		b.mu.Unlock()
+		return false
+	}
+	b.deletePendingApprovalLocked(reqID)
+	b.mu.Unlock()
+
+	if !b.s.cfg.Approvals.Respond(reqID, obj("action", action)) {
+		return false
+	}
+	b.replyStatic(target, msgID, approvalResultLabel(action), nil)
+	return true
 }
 
 func (b *bridge) tryConsumePendingQuestion(chatID, senderID string, target qqbotapi.Target, msgID, text string) bool {

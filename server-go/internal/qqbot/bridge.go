@@ -68,6 +68,7 @@ type bridge struct {
 	refOrder       []string
 	pendingQ       map[string]*pendingQuestion // chatID -> active AskUserQuestion
 	pendingA       map[string]pendingApproval  // reqID -> active tool approval
+	pendingAOrder  []string                    // FIFO insertion order of pendingA reqIDs
 	groupHist      map[string][]*jsonx.Object  // chatID -> recent group messages (max 20)
 	groupHistOrder []string                    // max 50 groups
 	groupLastReply map[string]int64            // chatID -> last bot reply timestamp ms
@@ -207,6 +208,7 @@ func (b *bridge) stop() {
 	b.pending = map[string]*turn{}
 	b.pendingQ = map[string]*pendingQuestion{}
 	b.pendingA = map[string]pendingApproval{}
+	b.pendingAOrder = nil
 	b.mu.Unlock()
 
 	for _, u := range unsubs {
@@ -402,8 +404,14 @@ func (b *bridge) handleMessage(ev *qqbotapi.MessageEvent) error {
 		b.rememberRef(idx, ev.Author.Username, text)
 	}
 
-	// If this chat has a pending text-based AskUserQuestion reply, consume it.
+	// Check AskUserQuestion first so numbered replies (1/2/3) answer an active
+	// question instead of accidentally approving/denying a concurrent tool call.
 	if b.tryConsumePendingQuestion(chatID, ev.SenderID(), ev.Target(), ev.ID, text) {
+		return nil
+	}
+
+	// If this chat has a pending tool approval reply (e.g. 1/2/3), consume it.
+	if b.tryConsumePendingApproval(chatID, ev.SenderID(), ev.Target(), ev.ID, text) {
 		return nil
 	}
 

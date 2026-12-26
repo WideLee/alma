@@ -523,9 +523,48 @@ func TestInteractiveApprovalsAndQuestions(t *testing.T) {
 	}()
 
 	card := waitBody("echo hello")
-	if !strings.Contains(card, `"specify_user_ids":["U1"]`) {
-		t.Fatalf("expected button permission scoped to U1, got %s", card)
+	if strings.Contains(card, "specify_user_ids") || !strings.Contains(card, `"permission":{"type":2}`) {
+		t.Fatalf("expected group button permission.type=2 without specify_user_ids, got %s", card)
 	}
+	assertValidKeyboard := func(body string) {
+		t.Helper()
+		var payload struct {
+			Keyboard struct {
+				Content struct {
+					Rows []struct {
+						Buttons []struct {
+							ID      string `json:"id"`
+							GroupID string `json:"group_id"`
+						} `json:"buttons"`
+					} `json:"rows"`
+				} `json:"content"`
+			} `json:"keyboard"`
+		}
+		if err := json.Unmarshal([]byte(body), &payload); err != nil {
+			t.Fatalf("unmarshal card: %v body=%s", err, body)
+		}
+		seenIDs := map[string]bool{}
+		count := 0
+		for _, r := range payload.Keyboard.Content.Rows {
+			for _, btn := range r.Buttons {
+				count++
+				if btn.ID == "" || len(btn.ID) > 40 {
+					t.Fatalf("invalid button id %q in %s", btn.ID, body)
+				}
+				if seenIDs[btn.ID] {
+					t.Fatalf("duplicate button id %q in %s", btn.ID, body)
+				}
+				seenIDs[btn.ID] = true
+				if len(btn.GroupID) > 16 {
+					t.Fatalf("group_id %q exceeds 16 chars in %s", btn.GroupID, body)
+				}
+			}
+		}
+		if count == 0 {
+			t.Fatalf("expected keyboard buttons in %s", body)
+		}
+	}
+	assertValidKeyboard(card)
 	b.mu.Lock()
 	var reqID string
 	for k := range b.pendingA {
@@ -578,9 +617,10 @@ func TestInteractiveApprovalsAndQuestions(t *testing.T) {
 	}()
 
 	q1Body := waitBody("Language?")
-	if !strings.Contains(q1Body, "(1/2)") || !strings.Contains(q1Body, `"specify_user_ids":["U1"]`) {
+	if !strings.Contains(q1Body, "(1/2)") || strings.Contains(q1Body, "specify_user_ids") || !strings.Contains(q1Body, `"permission":{"type":2}`) {
 		t.Fatalf("unexpected Q1 body: %s", q1Body)
 	}
+	assertValidKeyboard(q1Body)
 	b.mu.Lock()
 	pq := b.pendingQ[chatID]
 	b.mu.Unlock()
@@ -946,5 +986,266 @@ func TestFeishuParityFeatures(t *testing.T) {
 	defer mu.Unlock()
 	if uploadedFiles != 1 {
 		t.Fatalf("expected 1 auto-uploaded tool-result file, got %d", uploadedFiles)
+	}
+}
+
+func TestApprovalFallbackAndTextReply(t *testing.T) {
+	t.Setenv("ALMA_TOOL_APPROVAL", "ask")
+	for _, failStatus := range []int{http.StatusBadRequest, http.StatusForbidden} {
+		t.Run(http.StatusText(failStatus), func(t *testing.T) {
+			var mu sync.Mutex
+			var sentBodies []string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/app/getAppAccessToken" {
+					_, _ = w.Write([]byte(`{"access_token":"tok","expires_in":7200}`))
+					return
+				}
+				var raw json.RawMessage
+				_ = json.NewDecoder(r.Body).Decode(&raw)
+				body := string(raw)
+				mu.Lock()
+				sentBodies = append(sentBodies, body)
+				mu.Unlock()
+				if strings.Contains(body, `"msg_type":2`) {
+					w.WriteHeader(failStatus)
+					if failStatus == http.StatusBadRequest {
+						_, _ = w.Write([]byte(`{"code":40011021,"message":"请求参数rows.buttons.group_id无效"}`))
+					} else {
+						_, _ = w.Write([]byte(`{"code":40300001,"message":"keyboard forbidden"}`))
+					}
+					return
+				}
+				_, _ = w.Write([]byte(`{"id":"m-plain"}`))
+			}))
+			defer srv.Close()
+
+			waitMatch := func(pred func(string) bool, desc string) string {
+				t.Helper()
+				deadline := time.Now().Add(3 * time.Second)
+				for time.Now().Before(deadline) {
+					mu.Lock()
+					for _, body := range sentBodies {
+						if pred(body) {
+							mu.Unlock()
+							return body
+						}
+					}
+					mu.Unlock()
+					time.Sleep(10 * time.Millisecond)
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				t.Fatalf("status %d: timed out waiting for %s in %v", failStatus, desc, sentBodies)
+				return ""
+			}
+
+			var svc *Service
+			approvals := &toolapproval.Dispatcher{
+				InteractiveChannel: func(p string) bool { return p == Platform && svc != nil && svc.InteractiveEnabled() },
+			}
+			store := jsonx.NewObject()
+			store.Set("qqbot", obj("enabled", true, "appId", "1", "clientSecret", "s", "interactiveApproval", true, "markdownSupport", true))
+			svc = New(Config{
+				Settings:  func(context.Context) (*jsonx.Object, error) { return store, nil },
+				Approvals: approvals,
+				APIBase:   srv.URL,
+				TokenBase: srv.URL,
+			})
+			b := newBridge(svc, ReadSettings(store))
+			svc.mu.Lock()
+			svc.b = b
+			svc.mu.Unlock()
+			b.subscribeInteractions()
+			defer svc.Close()
+
+			c2cTarget := qqbotapi.Target{Scope: qqbotapi.ScopeC2C, ID: "U1"}
+			c2cChat := qqbotapi.FormatChatID(qqbotapi.ScopeC2C, "U1")
+			b.mu.Lock()
+			b.pending["th-c2c"] = &turn{threadID: "th-c2c", chatID: c2cChat, senderID: "U1", target: c2cTarget, msgID: "in-1"}
+			b.mu.Unlock()
+
+			decCh := make(chan toolapproval.Decision, 1)
+			go func() {
+				decCh <- approvals.Request(context.Background(), toolapproval.InputFrom(obj(
+					"source", "bash",
+					"title", "Allow Bash?",
+					"message", "Run ls",
+					"threadId", "th-c2c",
+					"metadata", obj("source", "qqbot", "command", "ls -la"),
+				)))
+			}()
+
+			// First attempt must be msg_type=2 with C2C permission.type=2 (no specify_user_ids).
+			mdCard := waitMatch(func(s string) bool { return strings.Contains(s, `"msg_type":2`) && strings.Contains(s, "ls -la") }, "markdown card")
+			if strings.Contains(mdCard, "specify_user_ids") || !strings.Contains(mdCard, `"type":2`) {
+				t.Fatalf("status %d: expected C2C permission.type=2 without specify_user_ids, got %s", failStatus, mdCard)
+			}
+
+			// Fallback must be msg_type=0 plain text with hints, no raw ** and no keyboard.
+			plainCard := waitMatch(func(s string) bool { return strings.Contains(s, `"msg_type":0`) && strings.Contains(s, "ls -la") }, "plain fallback")
+			if strings.Contains(plainCard, "**") || strings.Contains(plainCard, `"keyboard"`) {
+				t.Fatalf("status %d: plain fallback must not contain raw markdown or keyboard, got %s", failStatus, plainCard)
+			}
+			if !strings.Contains(plainCard, "1 允许一次 / 2 始终允许 / 3 拒绝") {
+				t.Fatalf("status %d: plain fallback missing reply hint: %s", failStatus, plainCard)
+			}
+
+			// Unrelated message must NOT be swallowed.
+			if b.tryConsumePendingApproval(c2cChat, "U1", c2cTarget, "in-2", "你好") {
+				t.Fatalf("status %d: unrelated text must not be swallowed", failStatus)
+			}
+
+			// Empty senderID must NOT bypass ownership check.
+			if b.tryConsumePendingApproval(c2cChat, "", c2cTarget, "in-empty", "1") {
+				t.Fatalf("status %d: empty senderID must not resolve approval", failStatus)
+			}
+
+			// Reply "1" resolves allow_once.
+			if !b.tryConsumePendingApproval(c2cChat, "U1", c2cTarget, "in-3", "1") {
+				t.Fatalf("status %d: expected reply '1' to resolve approval", failStatus)
+			}
+			dec := <-decCh
+			if !dec.Approved || dec.Action != "allow_once" {
+				t.Fatalf("status %d: expected allow_once, got %+v", failStatus, dec)
+			}
+			waitMatch(func(s string) bool { return strings.Contains(s, "已允许一次") }, "allow_once ack")
+		})
+	}
+
+	// Test allow_always, deny, group bystander rejection, and multi-user non-HOL blocking.
+	var mu sync.Mutex
+	var sentBodies []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/app/getAppAccessToken" {
+			_, _ = w.Write([]byte(`{"access_token":"tok","expires_in":7200}`))
+			return
+		}
+		var raw json.RawMessage
+		_ = json.NewDecoder(r.Body).Decode(&raw)
+		mu.Lock()
+		sentBodies = append(sentBodies, string(raw))
+		mu.Unlock()
+		_, _ = w.Write([]byte(`{"id":"m1"}`))
+	}))
+	defer srv.Close()
+
+	var svc *Service
+	approvals := &toolapproval.Dispatcher{
+		InteractiveChannel: func(p string) bool { return p == Platform && svc != nil && svc.InteractiveEnabled() },
+	}
+	store := jsonx.NewObject()
+	store.Set("qqbot", obj("enabled", true, "appId", "1", "clientSecret", "s", "interactiveApproval", true, "markdownSupport", false))
+	svc = New(Config{
+		Settings:  func(context.Context) (*jsonx.Object, error) { return store, nil },
+		Approvals: approvals,
+		APIBase:   srv.URL,
+		TokenBase: srv.URL,
+	})
+	b := newBridge(svc, ReadSettings(store))
+	svc.mu.Lock()
+	svc.b = b
+	svc.mu.Unlock()
+	b.subscribeInteractions()
+	defer svc.Close()
+
+	grpTarget := qqbotapi.Target{Scope: qqbotapi.ScopeGroup, ID: "G9"}
+	grpChat := qqbotapi.FormatChatID(qqbotapi.ScopeGroup, "G9")
+	b.mu.Lock()
+	b.pending["th-g"] = &turn{threadID: "th-g", chatID: grpChat, senderID: "U1", target: grpTarget, msgID: "in-g1"}
+	b.pending["th-g2"] = &turn{threadID: "th-g2", chatID: grpChat, senderID: "U2", target: grpTarget, msgID: "in-g2"}
+	b.mu.Unlock()
+
+	for _, tc := range []struct {
+		reply  string
+		want   string
+		okWant bool
+	}{
+		{"拒绝", "deny", false},
+		{"始终允许", "allow_always", true},
+	} {
+		decCh := make(chan toolapproval.Decision, 1)
+		go func() {
+			decCh <- approvals.Request(context.Background(), toolapproval.InputFrom(obj(
+				"source", "bash",
+				"title", "Allow?",
+				"message", "Run cmd",
+				"threadId", "th-g",
+				"metadata", obj("source", "qqbot", "command", "echo "+tc.want),
+			)))
+		}()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			b.mu.Lock()
+			n := len(b.pendingA)
+			b.mu.Unlock()
+			if n > 0 {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if b.tryConsumePendingApproval(grpChat, "U2", grpTarget, "in-b", tc.reply) {
+			t.Fatalf("bystander must not resolve approval via text %q", tc.reply)
+		}
+		if !b.tryConsumePendingApproval(grpChat, "U1", grpTarget, "in-u", tc.reply) {
+			t.Fatalf("expected requester text %q to resolve approval", tc.reply)
+		}
+		dec := <-decCh
+		if dec.Action != tc.want || dec.Approved != tc.okWant {
+			t.Fatalf("reply %q: got %+v want action=%s approved=%v", tc.reply, dec, tc.want, tc.okWant)
+		}
+	}
+
+	// Multi-user group approvals: U2 can resolve their own later approval even while U1's older approval is pending.
+	decU1 := make(chan toolapproval.Decision, 1)
+	decU2 := make(chan toolapproval.Decision, 1)
+	go func() {
+		decU1 <- approvals.Request(context.Background(), toolapproval.InputFrom(obj(
+			"source", "write_file",
+			"title", "Write 1?",
+			"threadId", "th-g",
+			"metadata", obj("source", "qqbot", "toolName", "write_file", "command", "w1"),
+		)))
+	}()
+	waitPending := func(want int) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			b.mu.Lock()
+			n := len(b.pendingA)
+			b.mu.Unlock()
+			if n >= want {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %d pending approvals", want)
+	}
+	waitPending(1)
+	go func() {
+		decU2 <- approvals.Request(context.Background(), toolapproval.InputFrom(obj(
+			"source", "read_file",
+			"title", "Read 2?",
+			"threadId", "th-g2",
+			"metadata", obj("source", "qqbot", "toolName", "read_file", "command", "r2"),
+		)))
+	}()
+	waitPending(2)
+	if !b.tryConsumePendingApproval(grpChat, "U2", grpTarget, "in-u2-1", "1") {
+		t.Fatal("U2 must be able to resolve their own approval without HOL blocking by U1")
+	}
+	if d2 := <-decU2; !d2.Approved || d2.Action != "allow_once" {
+		t.Fatalf("unexpected U2 decision: %+v", d2)
+	}
+	if !b.tryConsumePendingApproval(grpChat, "U1", grpTarget, "in-u1-3", "3") {
+		t.Fatal("U1 must still be able to resolve their approval")
+	}
+	if d1 := <-decU1; d1.Approved || d1.Action != "deny" {
+		t.Fatalf("unexpected U1 decision: %+v", d1)
+	}
+	b.mu.Lock()
+	leftA, leftOrder := len(b.pendingA), len(b.pendingAOrder)
+	b.mu.Unlock()
+	if leftA != 0 || leftOrder != 0 {
+		t.Fatalf("expected pendingA and pendingAOrder empty, got %d / %d", leftA, leftOrder)
 	}
 }

@@ -161,9 +161,6 @@ func (c *Client) SendText(ctx context.Context, t Target, text string, opts SendO
 		"content":  text,
 	}
 	applyReplyFields(body, opts)
-	if opts.Keyboard != nil {
-		body["keyboard"] = opts.Keyboard
-	}
 	var out MessageResponse
 	if err := c.Call(ctx, http.MethodPost, path, body, &out); err != nil {
 		return nil, err
@@ -190,14 +187,13 @@ func (c *Client) SendMarkdown(ctx context.Context, t Target, md string, opts Sen
 	var out MessageResponse
 	err = c.Call(ctx, http.MethodPost, path, body, &out)
 	var apiErr *APIError
-	shouldFallback := opts.FallbackPlain && errors.As(err, &apiErr) && apiErr.Status == http.StatusBadRequest
+	shouldFallback := opts.FallbackPlain && errors.As(err, &apiErr) && (apiErr.Status == http.StatusBadRequest || apiErr.Status == http.StatusForbidden)
 	if shouldFallback {
 		c.logf("qqbotapi: markdown send failed (%v), falling back to plain text", err)
 		return c.SendText(ctx, t, md, SendOptions{
-			MsgID:    opts.MsgID,
-			EventID:  opts.EventID,
-			MsgSeq:   opts.MsgSeq, // Same logical reply attempt rejected by server
-			Keyboard: opts.Keyboard,
+			MsgID:   opts.MsgID,
+			EventID: opts.EventID,
+			MsgSeq:  opts.MsgSeq, // Same logical reply attempt rejected by server
 		})
 	}
 	if err != nil {

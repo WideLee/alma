@@ -36,37 +36,59 @@ func TestReplyLimiter(t *testing.T) {
 }
 
 func TestSendMarkdownFallbackPlain(t *testing.T) {
-	var calls atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/app/getAppAccessToken" {
-			_, _ = w.Write([]byte(`{"access_token":"tok","expires_in":7200}`))
-			return
-		}
-		var body map[string]any
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		n := calls.Add(1)
-		if n == 1 {
-			if int(body["msg_type"].(float64)) != MsgTypeMarkdown {
-				t.Errorf("expected msg_type=2 first")
-			}
-			w.WriteHeader(http.StatusBadRequest)
-			_, _ = w.Write([]byte(`{"code":50056,"message":"markdown not allowed"}`))
-			return
-		}
-		if int(body["msg_type"].(float64)) != MsgTypeText {
-			t.Errorf("expected fallback msg_type=0, got %v", body["msg_type"])
-		}
-		_, _ = w.Write([]byte(`{"id":"ok-plain"}`))
-	}))
-	defer srv.Close()
+	for _, status := range []int{http.StatusBadRequest, http.StatusForbidden} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/app/getAppAccessToken" {
+					_, _ = w.Write([]byte(`{"access_token":"tok","expires_in":7200}`))
+					return
+				}
+				var body map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				n := calls.Add(1)
+				if n == 1 {
+					if int(body["msg_type"].(float64)) != MsgTypeMarkdown {
+						t.Errorf("status %d: expected msg_type=2 first", status)
+					}
+					if _, ok := body["keyboard"]; !ok {
+						t.Errorf("status %d: expected keyboard on markdown attempt", status)
+					}
+					w.WriteHeader(status)
+					_, _ = w.Write([]byte(`{"code":50056,"message":"markdown not allowed"}`))
+					return
+				}
+				if int(body["msg_type"].(float64)) != MsgTypeText {
+					t.Errorf("status %d: expected fallback msg_type=0, got %v", status, body["msg_type"])
+				}
+				if _, ok := body["keyboard"]; ok {
+					t.Errorf("status %d: expected no keyboard on plain-text fallback, got %v", status, body["keyboard"])
+				}
+				_, _ = w.Write([]byte(`{"id":"ok-plain"}`))
+			}))
+			defer srv.Close()
 
-	c := &Client{AppID: "1", AppSecret: "s", APIBase: srv.URL, TokenBase: srv.URL}
-	resp, err := c.SendMarkdown(context.Background(), Target{Scope: ScopeC2C, ID: "u1"}, "**hi**", SendOptions{
-		MsgID:         "m1",
-		MsgSeq:        1,
-		FallbackPlain: true,
-	})
-	if err != nil || resp.ID != "ok-plain" {
-		t.Fatalf("fallback failed: resp=%+v err=%v", resp, err)
+			c := &Client{AppID: "1", AppSecret: "s", APIBase: srv.URL, TokenBase: srv.URL}
+			kb := &InlineKeyboard{
+				Content: &CustomKeyboard{
+					Rows: []*KeyboardRow{{
+						Buttons: []*KeyboardButton{{
+							ID:         "b1",
+							RenderData: ButtonRenderData{Label: "OK", Style: 1},
+							Action:     ButtonActionConfig{Type: 1, Permission: ButtonPermission{Type: 2}, Data: "d"},
+						}},
+					}},
+				},
+			}
+			resp, err := c.SendMarkdown(context.Background(), Target{Scope: ScopeC2C, ID: "u1"}, "**hi**", SendOptions{
+				MsgID:         "m1",
+				MsgSeq:        1,
+				Keyboard:      kb,
+				FallbackPlain: true,
+			})
+			if err != nil || resp.ID != "ok-plain" {
+				t.Fatalf("status %d: fallback failed: resp=%+v err=%v", status, resp, err)
+			}
+		})
 	}
 }
