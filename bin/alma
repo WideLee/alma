@@ -13174,13 +13174,25 @@ Without --squad: the squad of the project this folder is in.`;
             !relToSelfies.startsWith(`..${_path.sep}`) &&
             !_path.isAbsolute(relToSelfies);
         if (targetMode === 'chat' && inSelfieAlbum) {
-            // Allow sending to owner only — check settings for ownerId
+            // Allow sending to owner only — Telegram uses ownerId; QQBot has no separate ownerId so allowlisted C2C users (where QR bind stores the owner) pass while groups stay blocked.
             let isOwner = false;
             try {
                 const settings = await api('GET', '/api/settings');
                 const ownerId = settings?.telegram?.ownerId;
                 if (ownerId && chatId === String(ownerId)) {
                     isOwner = true;
+                }
+                const trimmedChat = typeof chatId === 'string' ? chatId.trim() : '';
+                if (!isOwner && trimmedChat.startsWith('c2c:')) {
+                    const qqUid = trimmedChat.slice(4).trim();
+                    const qqAllowed = Array.isArray(settings?.qqbot?.allowedUserIds) ? settings.qqbot.allowedUserIds : [];
+                    if (qqUid && qqAllowed.some((u) => {
+                        const raw = String(u || '').trim();
+                        const norm = raw.startsWith('c2c:') ? raw.slice(4).trim() : raw;
+                        return norm === qqUid;
+                    })) {
+                        isOwner = true;
+                    }
                 }
             } catch {
                 /* can't verify, block by default */
